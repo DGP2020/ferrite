@@ -116,4 +116,8 @@ fn test_cli_help_includes_provider_and_bench_subcommand() {
         stdout.contains("bench"),
         "CLI help must include bench subcommand"
     );
+    assert!(
+        stdout.contains("integrate"),
+        "CLI help must include integrate subcommand"
+    );
 }

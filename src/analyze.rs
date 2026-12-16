@@ -28,13 +28,128 @@ impl Analyzer {
     }
 
     /// Extract migration units from a single C source file.
+    /// Uses `clang -Xclang -ast-dump=json` when `clang` is available, with lexical fallback.
     pub fn analyze_file(&self, path: &Path) -> anyhow::Result<Vec<MigrationUnit>> {
         let content = std::fs::read_to_string(path)?;
-        let mut units = Vec::new();
+        if let Some(clang_units) = Self::analyze_file_with_clang(path, &content) {
+            if !clang_units.is_empty() {
+                return Ok(clang_units);
+            }
+        }
+        Self::analyze_file_lexical(path, &content)
+    }
 
-        // For the vertical slice, parse standard C function definitions.
-        // If clang is present, clang -Xclang -ast-dump=json can be used;
-        // here we provide robust lexical extraction as base/fallback.
+    fn analyze_file_with_clang(path: &Path, content: &str) -> Option<Vec<MigrationUnit>> {
+        let mut cmd = std::process::Command::new("clang");
+        cmd.arg("-Xclang")
+            .arg("-ast-dump=json")
+            .arg("-fsyntax-only");
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                cmd.arg("-I").arg(parent);
+            }
+        }
+        let output = cmd.arg(path).output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+
+        let ast: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+        let inner = ast.get("inner")?.as_array()?;
+        let mut units = Vec::new();
+        let target_canon = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let mut in_target_file = true;
+
+        for node in inner {
+            if let Some(file) = node
+                .get("loc")
+                .and_then(|l| l.get("file"))
+                .and_then(|f| f.as_str())
+                .or_else(|| {
+                    node.get("range")
+                        .and_then(|r| r.get("begin"))
+                        .and_then(|b| b.get("file"))
+                        .and_then(|f| f.as_str())
+                })
+            {
+                let node_fname = Path::new(file)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(file);
+                in_target_file = target_canon.is_empty() || node_fname == target_canon;
+            }
+
+            if !in_target_file {
+                continue;
+            }
+            if node.get("kind").and_then(|k| k.as_str()) != Some("FunctionDecl") {
+                continue;
+            }
+            if node.get("isImplicit").and_then(|b| b.as_bool()) == Some(true) {
+                continue;
+            }
+
+            let Some(fn_inner) = node.get("inner").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            let has_body = fn_inner
+                .iter()
+                .any(|c| c.get("kind").and_then(|k| k.as_str()) == Some("CompoundStmt"));
+            if !has_body {
+                continue;
+            }
+
+            let begin_off = node
+                .get("range")
+                .and_then(|r| r.get("begin"))
+                .and_then(|b| b.get("offset"))
+                .and_then(|o| o.as_u64())? as usize;
+            let end_off = node
+                .get("range")
+                .and_then(|r| r.get("end"))
+                .and_then(|e| e.get("offset"))
+                .and_then(|o| o.as_u64())? as usize;
+
+            if begin_off >= content.len() || end_off < begin_off {
+                continue;
+            }
+            let slice_end = (end_off + 1).min(content.len());
+            let body = content[begin_off..slice_end].to_string();
+            let line_num = content[..begin_off].lines().count() + 1;
+
+            let sig_part = body.split('{').next()?.trim();
+            let Some((fn_name, rust_contract)) = parse_c_signature(sig_part) else {
+                continue;
+            };
+
+            let mut callees = Vec::new();
+            collect_clang_callees(node, &fn_name, &mut callees);
+            let ast_nodes = count_clang_ast_nodes(node);
+            let mut features = Self::features(&body, callees.len());
+            features.ast_node_count = ast_nodes;
+
+            units.push(MigrationUnit {
+                id: format!("fn_{}", fn_name),
+                name: fn_name,
+                signature: sig_part.to_string(),
+                rust_contract_sig: rust_contract,
+                source_ref: format!("{}:{}", path.display(), line_num),
+                source_body: body,
+                callees,
+                features,
+                status: UnitStatus::Analyzed,
+                assurance_level: None,
+            });
+        }
+
+        Some(units)
+    }
+
+    fn analyze_file_lexical(path: &Path, content: &str) -> anyhow::Result<Vec<MigrationUnit>> {
+        let mut units = Vec::new();
         let mut lines = content.lines().enumerate().peekable();
         while let Some((line_idx, line)) = lines.next() {
             let trimmed = line.trim();
@@ -88,7 +203,8 @@ impl Analyzer {
                     }
 
                     let body = body_lines.join("\n");
-                    let features = Self::features(&body, 0);
+                    let callees = extract_lexical_callees(&body, &fn_name);
+                    let features = Self::features(&body, callees.len());
 
                     units.push(MigrationUnit {
                         id: format!("fn_{}", fn_name),
@@ -97,7 +213,7 @@ impl Analyzer {
                         rust_contract_sig: rust_contract,
                         source_ref: format!("{}:{}", path.display(), line_idx + 1),
                         source_body: body,
-                        callees: vec![],
+                        callees,
                         features,
                         status: UnitStatus::Analyzed,
                         assurance_level: None,
@@ -112,7 +228,8 @@ impl Analyzer {
     /// Derive the feature vector the plan stage and harness generator consume.
     pub fn features(body: &str, callee_count: usize) -> FeatureVector {
         let line_count = body.lines().count() as u32;
-        let has_pointers = body.contains('*');
+        let pointer_op_count = body.matches('*').count() as u32;
+        let has_pointers = pointer_op_count > 0;
         let has_strings = body.contains("char *") || body.contains("char*");
         let has_loops = body.contains("for") || body.contains("while") || body.contains("goto");
 
@@ -123,12 +240,15 @@ impl Analyzer {
             || body.contains("buf")
             || body.contains("size_t");
 
+        let buffer_length_pairs = u32::from(has_pointers && has_buffer_indicators);
         let has_out_params = has_pointers
             && (body.contains("out") || body.contains("*out") || body.contains("*res"));
 
         let harnessable = !has_pointers || has_strings || has_buffer_indicators;
 
         FeatureVector {
+            pointer_op_count,
+            buffer_length_pairs,
             ast_node_count: body.chars().count() as u32 / 4,
             line_count,
             has_loops,
@@ -140,6 +260,92 @@ impl Analyzer {
             ..Default::default()
         }
     }
+}
+
+fn collect_clang_callees(node: &serde_json::Value, self_name: &str, callees: &mut Vec<String>) {
+    if node.get("kind").and_then(|k| k.as_str()) == Some("CallExpr") {
+        if let Some(inner) = node.get("inner").and_then(|v| v.as_array()) {
+            for child in inner {
+                if let Some(name) = find_decl_ref_name(child) {
+                    if name != self_name {
+                        let id = format!("fn_{}", name);
+                        if !callees.contains(&id) {
+                            callees.push(id);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(inner) = node.get("inner").and_then(|v| v.as_array()) {
+        for child in inner {
+            collect_clang_callees(child, self_name, callees);
+        }
+    }
+}
+
+fn find_decl_ref_name(node: &serde_json::Value) -> Option<&str> {
+    if node.get("kind").and_then(|k| k.as_str()) == Some("DeclRefExpr") {
+        return node
+            .get("referencedDecl")
+            .and_then(|d| d.get("name"))
+            .and_then(|n| n.as_str());
+    }
+    if let Some(inner) = node.get("inner").and_then(|v| v.as_array()) {
+        for child in inner {
+            if let Some(name) = find_decl_ref_name(child) {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+fn count_clang_ast_nodes(node: &serde_json::Value) -> u32 {
+    let mut count = 1u32;
+    if let Some(inner) = node.get("inner").and_then(|v| v.as_array()) {
+        for child in inner {
+            count = count.saturating_add(count_clang_ast_nodes(child));
+        }
+    }
+    count
+}
+
+fn extract_lexical_callees(body: &str, self_name: &str) -> Vec<String> {
+    let mut callees = Vec::new();
+    let body_after_brace = body.split_once('{').map(|(_, b)| b).unwrap_or(body);
+    let bytes = body_after_brace.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &body_after_brace[start..i];
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len()
+                && bytes[j] == b'('
+                && ident != self_name
+                && !matches!(
+                    ident,
+                    "if" | "for" | "while" | "switch" | "return" | "sizeof"
+                )
+            {
+                let id = format!("fn_{}", ident);
+                if !callees.contains(&id) {
+                    callees.push(id);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    callees
 }
 
 fn walkdir(dir: &Path) -> anyhow::Result<Vec<std::path::PathBuf>> {

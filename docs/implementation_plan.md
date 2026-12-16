@@ -1,4 +1,7 @@
-# Ferrite Next Stage: Offline-First Bench Lite and Demo
+# [Historical Planning Note] Ferrite Next Stage: Offline-First Bench Lite and Demo
+
+> [!NOTE]
+> This is an archived planning document from early v0.1 development. For the current implemented architecture, CLI, and verified benchmark results, see [`docs/ARCHITECTURE.md`](ARCHITECTURE.md), [`docs/SPECIFICATION.md`](SPECIFICATION.md), and [`docs/EVALUATION_REPORT.md`](EVALUATION_REPORT.md).
 
 ## Goal Description
 Phase 0-1 is done (vertical slice on `clamp`). This stage makes Ferrite demo-ready and resume-ready **without LLM API keys**, while keeping a clean path to real models later.

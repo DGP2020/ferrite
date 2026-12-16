@@ -1,3 +1,3 @@
-# WSL2 Linux Runtime and Single-Threaded Verification Execution
+# Linux Verification Environment and Single-Threaded Execution
 
-Cross-filesystem file I/O from `/mnt/c` degrades compilation speed significantly, while Windows host memory is constrained to 8 GB. Ferrite runs natively inside WSL2 in the Linux home directory (`~/ferrite`) with a 5 GB RAM / 4 GB swap cap, allowing concurrent LLM API calls but strictly serializing heavy compilation and fuzz jobs (with `-rss_limit_mb=1024` for libFuzzer).
+AddressSanitizer and UndefinedBehaviorSanitizer runtimes are available in standard Linux environments (`docker/Dockerfile`, `.github/workflows/ci.yml`), whereas Windows MinGW lacks `-lasan` / `-lubsan` and uses OS guard pages plus `-ftrapv` instead. Ferrite runs heavy compilation and differential verification sequentially to keep memory usage bounded across both Linux containers (`--network none`) and local developer machines.

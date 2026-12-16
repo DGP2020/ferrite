@@ -1,240 +1,87 @@
 # Ferrite Verification Engine
 
-The **Verification Engine** is the deterministic core of Ferrite. In automated translation, language models often generate syntactically convincing code that contains subtle behavioral regressions, silent precision truncations, or boundary errors.
-
-Ferrite rejects LLM self-evaluation. Equivalence between C and Rust is proven empirically through differential execution under memory sanitizers, structured fuzzing, and regression tests.
+The **Verification Engine** is the deterministic core of Ferrite. Equivalence between C and Rust is tested empirically through differential execution, compiler/OS fault isolation, and integration against original C test suites—never by LLM self-evaluation.
 
 ---
 
 ## 1. The Assurance Ladder
 
-Every migrated function is assigned the highest level it demonstrably attains on the Ferrite Assurance Ladder:
-
-| Level | Name | Verification Method | Exit Criteria |
-| :---: | :--- | :--- | :--- |
-| **L0** | **Syntactic & Typestate** | `cargo check` and `cargo clippy -- -D warnings` | Compiles without errors; passes strict linter rules; 0 unapproved `unsafe` blocks. |
-| **L1** | **Unit Tested** | Unit tests synthesized from existing C tests or doc examples | Passes all standalone unit tests with identical return values for known inputs. |
-| **L2** | **Differentially Tested** | In-process differential fuzzing campaign against compiled C | Zero output discrepancies across thousands of random and boundary inputs; coverage plateau reached. |
-| **L3** | **Stateful API Tested** | Sequential operation fuzzing on opaque handles | Equivalence verified across sequences of stateful calls (`init` $\rightarrow$ `op` $\rightarrow$ `free`). |
-| **L4** | **Hybrid Integrated** | Execution of original C project test suite via source delegation shims | Entire C library test suite passes with translated Rust function dynamically linked. |
-| **L5** | **Formally Bounded** | Symbolic execution (KLEE / Kani) or bounded equivalence | Formally verified bounded equivalence for pure computational blocks. |
+| Level | Name | Status in v0.1 | Verification Method |
+| :---: | :--- | :---: | :--- |
+| **L0** | **Syntactic & Contract** | **Implemented** | `syn` AST contract + zero-`unsafe` check and `rustc --crate-type lib --emit=metadata` (`cargo clippy` enforced in CI). |
+| **L1** | **Unit Tested** | *Planned* | Not implemented as a separate gate in v0.1. |
+| **L2** | **Differentially Tested** | **Implemented** | Unified C+Rust differential runner across 10,012 deterministic boundary + PRNG inputs (`Verifier::verify`). |
+| **L3** | **Stateful API Tested** | **Demo Implemented** | `StatefulVerifier::verify_ringbuffer_l3` tests 2,000 randomized `Push`/`Pop`/`Len`/`IsEmpty`/`Clear` ops on `CRingBuf` vs `RustRingBuf` (`tests/stateful_test.rs`). |
+| **L4** | **Hybrid Integrated** | **Implemented** | `Integrator::migrate_and_verify_l4` (`ferrite integrate`) links `ferrite_<name>` C delegation shims + Rust FFI exports and runs the library's C test suite. |
+| **L5** | **Formally Bounded** | *Planned* | Not implemented in v0.1 (symbolic execution / Kani deferred). |
 
 ---
 
-## 2. Tri-Binary Differential Triage (ADR 0003)
+## 2. Tri-Binary Differential Triage (`src/verify.rs`)
 
-Differential testing frequently surfaces mismatches, but not all mismatches mean the Rust code is wrong. Often, an unusual input triggers an undefined behavior or memory safety defect in the legacy C implementation that Rust's type system handles safely.
-
-To definitively isolate the root cause of every mismatch, Ferrite executes a **Tri-Binary Triage strategy**:
+When a discrepancy or crash occurs during differential execution, Ferrite compiles and executes three separate binaries to distinguish a Rust translation defect from a latent defect in the original C code:
 
 ```mermaid
 flowchart TD
-    INPUT["Generated Fuzz Input"] --> DIFF{"Unified Differential Binary<br/>(C Shim + Rust Translation)"}
-    
-    DIFF -- "Outputs Match" --> NEXT["Continue Fuzz Campaign"]
-    DIFF -- "Execution Divergence or Crash" --> TRIAGE["Triage Sub-Binaries"]
-    
-    TRIAGE --> C_BIN["1. Standalone C Binary<br/>(clang + ASan/UBSan)"]
-    TRIAGE --> R_BIN["2. Standalone Rust Binary<br/>(rustc + debug assertions)"]
-    
-    C_BIN -- "ASan / UBSan Crash or Error" --> LATENT["Verdict: C_LATENT_BUG<br/>(Memory defect in original C)"]
-    C_BIN -- "C Executes Cleanly" --> R_CHECK{"Check Rust Behavior"}
-    
-    R_CHECK -- "Rust Returned Divergent Value or Panicked" --> DIVERGED["Verdict: DIVERGED<br/>(Translation defect to repair)"]
-    R_CHECK -- "Rust Memory Error" --> RUST_BUG["Verdict: TRANSLATION_FAULT"]
+    INPUT["Deterministic Boundary + PRNG Inputs"] --> DIFF{"1. Unified Differential Binary<br/>(Guard-Paged C Shim + Safe Rust)"}
+
+    DIFF -- "All 10,012 Executions Match" --> EQUIV["Verdict: Equivalent (L2)"]
+    DIFF -- "Mismatch (Exit 42) or Crash" --> TRIAGE["Tri-Binary Triage"]
+
+    TRIAGE --> R_BIN["2. Standalone Rust-Only Binary<br/>(rustc -C debug-assertions=on)"]
+    TRIAGE --> C_BIN["3. Standalone C-Only Binary<br/>(ASan/UBSan or -ftrapv + Guard Pages)"]
+
+    R_BIN -- "Rust Panics / Fails" --> DIVERGED["Verdict: Diverged (L0)<br/>(Rust defect -> Repair Loop)"]
+    R_BIN -- "Rust Succeeds" --> C_CHECK{"Check C-Only Binary"}
+    C_CHECK -- "C Faults / Sanitizer / Trap" --> LATENT["Verdict: CLatentBug (L2)<br/>(C defect exposed; Rust safe)"]
+    C_CHECK -- "C Clean" --> DIVERGED
 ```
 
 ### Triage Matrix
 
-| Differential Output | C Binary (ASan/UBSan) | Rust Binary | Classification | Action |
-| :--- | :--- | :--- | :--- | :--- |
-| Identical return & buffers | Clean | Clean | **Equivalent (L2)** | Increment execution count; monitor edge coverage. |
-| Return mismatch | Clean | Clean | **Diverged** | Minimize counterexample input; route to repair prompt. |
-| Crash / Signal | Crash (ASan/UBSan report) | Clean return / safe Err | **C Latent Bug** | Log CWE finding, archive sanitizer backtrace, mark Rust verified. |
-| Crash / Signal | Clean | Panic / Unwind | **Diverged** | Minimize crash input; escalate model tier for repair. |
-| Link / Compilation error | N/A | N/A | **Harness Failed** | Flag signature or type-contract generation issue. |
-
----
-
-## 3. In-Process Differential Harness Generation
-
-Harnesses are generated deterministically by `src/verify/harness/gen.rs`.
-
-### Architecture of the Unified Binary
-
-```
-+--------------------------------------------------------------+
-| Unified Differential Runner Binary                           |
-|                                                              |
-|  +--------------------+             +---------------------+  |
-|  | C Implementation   |             | Rust Implementation |  |
-|  | (Compiled via CC)  |             | (Compiled via rustc)|  |
-|  +---------+----------+             +----------+----------+  |
-|            |                                   |             |
-|            v                                   v             |
-|  +--------------------+             +---------------------+  |
-|  | C FFI Shim Header  |             | extern "C" Wrapper  |  |
-|  +---------+----------+             +----------+----------+  |
-|            |                                   |             |
-|            +-----------------+-----------------+             |
-|                              |                               |
-|                              v                               |
-|             +---------------------------------+              |
-|             | Harness Comparator (main)       |              |
-|             |  - Read seed input (argv[1])    |              |
-|             |  - Execute C shim               |              |
-|             |  - Execute Rust wrapper         |              |
-|             |  - Compare results & buffers    |              |
-|             +---------------------------------+              |
-+--------------------------------------------------------------+
-```
-
-### Seed Corpus & Edge-Case Generation
-Before open-ended fuzzing begins, Ferrite synthesizes deterministic boundary seeds for each parameter:
-- **Integers**: `0`, `1`, `-1`, `i32::MIN`, `i32::MAX`, signed/unsigned overflow boundaries.
-- **Buffers / Slices**: Empty slices (`len = 0`), single-element buffers, off-by-one lengths, alignment-unaligned buffers.
-- **Strings**: Empty strings `""`, strings without trailing nulls, embedded null bytes, strings exceeding expected buffer capacity.
-
----
-
-## 4. Two-Phase Reproduction Check & Repair Loop (ADR 0008)
-
-When a translation divergence is detected, blindly sending raw errors back to the model wastes token budget and CPU cycles. Ferrite implements a two-phase confirmation protocol:
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant Verifier as Verification Engine
-    participant Repo as Reproduction Runner
-    participant LLM as Provider Layer
-    
-    Note over Verifier: Mismatch detected on input X
-    Verifier->>Repo: Phase 1: Synthesize standalone test(X)
-    Repo->>Repo: Execute test(X) against failing translation
-    
-    alt Test does NOT reproduce failure
-        Repo-->>Verifier: Reproduction failed (flaky or harness issue)
-        Note over Verifier: Abort repair; inspect harness
-    else Test confirms failure
-        Repo-->>LLM: Repair prompt (contract, code, failing test, diff)
-        LLM-->>Repo: Patched Rust translation
-        
-        Note over Repo: Phase 2: Post-repair check
-        Repo->>Repo: Re-execute test(X) against patched code
-        
-        alt Patched code still fails test(X)
-            Repo-->>LLM: Escalated repair attempt with error feedback
-        else Patched code passes test(X)
-            Repo-->>Verifier: Re-launch full differential fuzz campaign
-        end
-    end
-```
-
----
-
-## 5. Latent Bug Classification & Cybersecurity Reporting
-
-When the C implementation crashes under AddressSanitizer or UndefinedBehaviorSanitizer while the Rust translation completes safely, Ferrite captures the event as a **C Latent Bug**.
-
-### Taxonomy & CWE Mapping
-
-| Sanitizer Output Pattern | CWE Classification | Description |
-| :--- | :--- | :--- |
-| `AddressSanitizer: global-buffer-overflow` / `stack-buffer-overflow` | **CWE-787** | Out-of-bounds Write |
-| `AddressSanitizer: out-of-bounds-read` | **CWE-125** | Out-of-bounds Read |
-| `AddressSanitizer: heap-use-after-free` | **CWE-416** | Use After Free |
-| `UndefinedBehaviorSanitizer: signed-integer-overflow` | **CWE-190** | Integer Overflow / Wrap Around |
-| `AddressSanitizer: SEGV on unknown address 0x00000000` | **CWE-476** | NULL Pointer Dereference |
-
-### Finding Artifacts
-For each verified latent defect, Ferrite generates:
-1. **Trigger Input**: Raw and minimized binary payload that reproduces the sanitizer violation.
-2. **Crash Backtrace**: Full symbolicated stack trace from AddressSanitizer.
-3. **C vs. Rust Execution Diffs**: Side-by-side demonstration showing the C crash alongside Rust's safe execution (e.g. `None`, `Err(OutOfBounds)`, or clamped computation).
-
----
-
-## 6. Stateful API Fuzzing for L3 Assurance (`src/verify/stateful.rs`)
-
-Pure scalar and stateless buffer functions are fully verified under L2 differential fuzzing. However, systems libraries (ring buffers, memory pools, parser contexts, opaque connection handles) maintain internal state across function invocations (`init` $\rightarrow$ `op1` $\rightarrow$ `op2` $\rightarrow$ `free`).
-
-Ferrite's `StatefulVerifier` elevates stateful migrations to **Assurance Level L3**:
-
-```mermaid
-flowchart LR
-    GEN["Random Sequence Generator<br/>(PRNG Seed)"] --> OPS["Op Sequence: [Push, Pop, Len, Clear]"]
-    OPS --> C_HANDLE["Opaque C Handle<br/>(c_ringbuf_push, pop, len)"]
-    OPS --> R_HANDLE["Rust Safe Model<br/>(RingBuf::push, pop, len)"]
-    C_HANDLE --> CMP{"State Invariant Comparator<br/>(assert identical state after every op)"}
-    R_HANDLE --> CMP
-    CMP -- "All Ops Match Across Runs" --> L3["Verdict::Equivalent (L3)"]
-    CMP -- "State Desynchronization" --> DIV["Verdict::Diverged (Counterexample Op Trace)"]
-```
-
-### Operation Sequence Invariants
-1. **Sequence Synthesis**: Generates hundreds of randomized operations (`RingBufOp::Push(val)`, `RingBufOp::Pop`, `RingBufOp::Len`, `RingBufOp::IsEmpty`, `RingBufOp::Clear`).
-2. **Dual-Model Execution**: Concurrently drives the C implementation via raw pointers and the Rust implementation via safe abstractions.
-3. **Continuous Step Invariance**: Validates return values, internal buffer counts, and boundary behaviors after every single operation.
-4. **Fault Injection Guard**: Tested via mutation fault injection—if the Rust model drops an element or drifts by 1 index, the verifier immediately halts with `VerdictKind::Diverged`.
-
----
-
-## 7. Hybrid C+Rust Integration & L4 Verification (`src/integrate.rs`)
-
-The ultimate real-world test for any migrated module is whether the parent project's existing tests continue to pass when compiled against a hybrid binary.
-
-Ferrite's `Integrator` orchestrates the **L4 Verification** workflow (ADR 0005, ADR 0009):
-
-```
-+-------------------------------------------------------------+
-| Hybrid Project Build (e.g. bench/lib_checksum)              |
-|                                                             |
-|  +------------------------+      +-----------------------+  |
-|  | Original C Header      |      | Safe Rust Library     |  |
-|  | checksum.h             |      | (Compiled staticlib)  |  |
-|  +-----------+------------+      +-----------+-----------+  |
-|              |                               |              |
-|              v                               v              |
-|  +------------------------+      +-----------------------+  |
-|  | Source-Level Shim      |      | Exported FFI Symbols  |  |
-|  | ferrite_shims.c        +----->+ ferrite_adler32_step  |  |
-|  | (Replaces C functions) |      | ferrite_crc32_buf     |  |
-|  +-----------+------------+      +-----------------------+  |
-|              |                                              |
-|              v                                              |
-|  +-------------------------------------------------------+  |
-|  | Native C Project Test Harness (e.g. test_checksum.c)  |  |
-|  | Executes test_cmd from ferrite.toml                   |  |
-|  | Returns 0 -> PROMOTED TO ASSURANCE LEVEL L4           |  |
-|  +-------------------------------------------------------+  |
-+-------------------------------------------------------------+
-```
-
-### L4 Promotion Criteria
-To reach `AssuranceLevel::L4`, a `MigrationUnit` must:
-1. Pass L0 compilation and Clippy checks with 0 unsafe lines.
-2. Pass L2 differential fuzzing across $\ge 10,000$ inputs with 100% coverage plateau.
-3. Successfully link as a static archive (`libferrite_<name>.a`) via source shims into the target C library.
-4. Pass the library's original test suite (e.g., standard RFC 1950 and IEEE 802.3 test vectors) with zero regressions.
-
----
-
-## 8. Ferrite-Bench Lite & Planted Defect Suite
-
-To evaluate verifier accuracy and demonstrate `CLatentBug` triage without requiring external LLM API tokens, Ferrite provides **Ferrite-Bench Lite** (`bench/manifest.toml`):
-
-### Benchmark Composition (34 Functions)
-- **Tier 1 (Scalars & Strings)**: Math utilities, popcounts, leap year logic, GCD, bounded string lengths, ASCII parsers.
-- **Tier 2 (Buffers & Parsers)**: Buffer checksums, byte reversals, key-value line counters, hexadecimal parsers.
-- **Tier 3 (Stateful Systems)**: Ring-buffer index calculators, ring-buffer capacity monitors, token bucket rate-limiters.
-- **Real Library (`lib_checksum`)**: `adler32_step`, `crc32_byte`, and `crc32_buf` migrated to L4.
-
-### Planted C Latent Bugs
-The benchmark includes 4 deliberate legacy C memory safety defects to verify sanitizer triage fidelity:
-
-| Bug Identifier | C Vulnerability Pattern | Sanitizer Diagnosis | Safe Rust Defense |
+| Differential Outcome | Rust-Only Binary | C-Only Binary (`ASan/UBSan` or `-ftrapv` + Guard Pages) | Verdict |
 | :--- | :--- | :--- | :--- |
-| `bug_off_by_one_read` | Accesses `buf[len]` when `len == 0` or off-by-one | **CWE-125**: Out-of-bounds Read | Returns `None` or safely checks `len` |
-| `bug_signed_overflow_abs` | Executes `-x` on `INT_MIN` in C | **CWE-190**: Signed Integer Overflow UB | `x.wrapping_abs()` or `checked_abs()` |
-| `bug_oob_write_reset` | Loops `for (size_t i = 0; i <= len; i++) buf[i] = 0;` | **CWE-787**: Out-of-bounds Write | `buf.iter_mut().for_each(...)` bounds safety |
-| `bug_empty_slice_head` | Dereferences `buf[0]` without checking `len > 0` | **CWE-476**: NULL/OOB Dereference | `buf.first().copied().unwrap_or(0)` |
+| Identical outputs for 10,012 runs | *(not needed)* | *(not needed)* | **`Equivalent` (`L2`)** |
+| Output mismatch (`exit 42`) | Clean (`exit 0`) | Clean (`exit 0`) | **`Diverged` (`L0`)** |
+| Output mismatch (`exit 42`) or crash | Clean (`exit 0`) | ASan/UBSan error, `-ftrapv` abort, or guard-page fault | **`CLatentBug` (`L2`)** |
+| Rust runtime panic | Panics (`exit != 0`) | Clean (`exit 0`) | **`Diverged` (`L0`)** |
+| Compile / link error | N/A | N/A | **`CompileFailed` / `HarnessFailed`** |
+
+---
+
+## 3. Deterministic Harness & OS Guard Pages (`src/verify/harness/gen.rs`)
+
+For every `MigrationUnit` in Phase 1 scope, `HarnessGen::from_template` deterministically emits:
+1. **`<fn_name>_shim.c`**:
+   - Wraps slice inputs (`&[u8]` / `&mut [u8]`) in a two-page buffer where the second page is marked inaccessible (`VirtualAlloc` + `VirtualProtect(PAGE_NOACCESS)` on Windows; `mmap` + `mprotect(PROT_NONE)` on POSIX).
+   - Places the `len` buffer bytes flush against the guard-page boundary (`page0 + page_size - len`), so any off-by-one read (`buf[len]`), off-by-one write (`buf[len] = 0`), or empty-slice dereference (`buf[0]` when `len == 0`) triggers an immediate hardware memory fault (`SIGSEGV` / `STATUS_ACCESS_VIOLATION`) even on platforms without AddressSanitizer.
+2. **`<fn_name>_fuzz.rs`**, **`<fn_name>_c_only.c`**, and **`<fn_name>_rust_only.rs`**:
+   - Share an identical deterministic input generator:
+     - **Scalars**: `0`, `1`, `-1`, `10`, `100`, `-5`, `255`, `i32::MAX`, `i32::MIN`, followed by 64-bit LCG PRNG values up to 10,012 iterations.
+     - **Slices (`&[u8]` / `&mut [u8]`)**: Lengths `0`, `1`, `4`, `16`, followed by PRNG lengths `< 64`.
+     - **Strings (`&str`)**: Lengths `0`, `1`, `5`, `12`, followed by ASCII bytes (`32..126`) of length `< 32`.
+   - Accept an optional target iteration index (`argv[1]`) so Tri-Binary Triage can re-execute the exact failing input in isolation.
+
+> [!NOTE]
+> Code coverage (`coverage_c_percent`, `coverage_rust_percent`) and Miri (`miri_ok`) are not currently executed by `Verifier`; those fields are recorded honestly as `None` (`null` in JSON) rather than hardcoded estimates.
+
+---
+
+## 4. Repair Loop (`src/translate.rs`)
+
+`Translator::translate_and_verify` retries failed compilations and counterexample divergences up to `max_repairs` (default `2`):
+1. Rejects any candidate containing `unsafe` items/blocks or failing `syn` signature contract matching before `rustc` is invoked.
+2. On `VerdictKind::Diverged`, passes the failing Rust code and differential counterexample notes (`DIVERGED: iter=..., rust=..., c=...`) into `build_repair_prompt` and requests a repaired translation (supporting `ReplayProvider` multi-attempt fixtures `<fn_name>.attempt1.rs.md` $\rightarrow$ `<fn_name>.rs.md`, tested in `tests/provider_test.rs`).
+
+---
+
+## 5. Planted C Latent Bug Suite (`bench/planted_bugs/bugs.c`)
+
+`Verifier` classifies defects strictly from execution signals (no source-comment scanning or keyword matching), verified in `tests/verify_test.rs::verifier_triages_c_latent_bugs_without_bug_comments`:
+
+| Bug Identifier | C Defect | Observed Trigger in Triage | Safe Rust Handling |
+| :--- | :--- | :--- | :--- |
+| `bug_off_by_one_read` | Loops `i <= len`, reading `buf[len]` | Guard-page fault / ASan OOB read (manual CWE-125) | `buf.iter()` stays within bounds |
+| `bug_signed_overflow_abs` | Negates `INT_MIN` via `-x` | UBSan `signed-integer-overflow` (Linux) or `-ftrapv` abort (Windows) (manual CWE-190) | `x.saturating_abs()` |
+| `bug_oob_write_reset` | Loops `i <= len`, writing `buf[len] = 0` | Guard-page fault / ASan OOB write (manual CWE-787) | `buf.iter_mut()` stays within bounds |
+| `bug_empty_slice_head` | Reads `buf[len]` when `len == 0` | Guard-page fault / ASan OOB read (manual CWE-125) | `buf.first().copied().unwrap_or(0)` |

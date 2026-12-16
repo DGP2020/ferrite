@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use ferrite::bench::{BenchManifest, BenchRunner};
 use ferrite::dashboard::Dashboard;
+use ferrite::integrate::Integrator;
 use ferrite::models::{FunctionReport, LibraryConfig, LibraryMeta, UnitStatus};
 use ferrite::policy::{CascadePolicy, StaticPolicy};
 use ferrite::provider::provider_from_env;
@@ -52,6 +53,20 @@ enum Commands {
         #[arg(long, value_enum, default_value = "replay")]
         provider: ProviderChoice,
     },
+    /// Migrate a C library with ferrite.toml and run its original C test suite against the hybrid build (L4).
+    Integrate {
+        /// Path to the C library directory containing ferrite.toml.
+        #[arg(long, default_value = "bench/lib_checksum")]
+        lib_dir: PathBuf,
+
+        /// Where to write generated hybrid shims, Rust FFI runner, and harnesses.
+        #[arg(long, default_value = "ferrite-out")]
+        work_dir: PathBuf,
+
+        /// Which translation provider to use (`replay`, `mock`, or `openai`).
+        #[arg(long, value_enum, default_value = "replay")]
+        provider: ProviderChoice,
+    },
 }
 
 #[derive(clap::ValueEnum, Debug, Clone)]
@@ -80,19 +95,40 @@ impl ProviderChoice {
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
-    if let Some(Commands::Bench {
-        manifest,
-        work_dir,
-        provider,
-    }) = cli.command
-    {
-        std::fs::create_dir_all(&work_dir)?;
-        let provider_impl = provider_from_env(Some(provider.as_str()))?;
-        let bench_manifest = BenchManifest::load(&manifest)?;
-        let runner = BenchRunner::new(provider_impl, &work_dir);
-        let summary = runner.run_manifest(&bench_manifest, std::path::Path::new("."))?;
-        println!("{}", summary.format_leaderboard());
-        return Ok(());
+    if let Some(command) = cli.command {
+        match command {
+            Commands::Bench {
+                manifest,
+                work_dir,
+                provider,
+            } => {
+                std::fs::create_dir_all(&work_dir)?;
+                let provider_impl = provider_from_env(Some(provider.as_str()))?;
+                let bench_manifest = BenchManifest::load(&manifest)?;
+                let runner = BenchRunner::new(provider_impl, &work_dir);
+                let summary = runner.run_manifest(&bench_manifest, std::path::Path::new("."))?;
+                println!("{}", summary.format_leaderboard());
+                return Ok(());
+            }
+            Commands::Integrate {
+                lib_dir,
+                work_dir,
+                provider,
+            } => {
+                std::fs::create_dir_all(&work_dir)?;
+                let provider_impl = provider_from_env(Some(provider.as_str()))?;
+                let integrator = Integrator::new(provider_impl, &work_dir);
+                let report = integrator.migrate_and_verify_l4(&lib_dir)?;
+                println!(
+                    "[Integrate] Library '{}' migrated {} unit(s); L4 C test suite passed: {}",
+                    report.library_name, report.units_migrated, report.l4_passed
+                );
+                if !report.l4_passed {
+                    anyhow::bail!("L4 hybrid C+Rust test suite failed: {}", report.test_output);
+                }
+                return Ok(());
+            }
+        }
     }
 
     std::fs::create_dir_all(&cli.work_dir)?;
@@ -138,68 +174,29 @@ fn main() -> anyhow::Result<()> {
 
     for mut unit in planned_units {
         eprintln!(
-            "\x1b[1;36m[Translate]\x1b[0m Generating Rust for '{}'...",
-            unit.name
-        );
-        unit.status = UnitStatus::Translating;
-
-        let attempt = translator.translate_one(&unit, &[])?;
-        if !attempt.compile_result.ok {
-            eprintln!(
-                "\x1b[1;31m[Compile Failed]\x1b[0m Rust compilation failed for '{}'",
-                unit.name
-            );
-            unit.status = UnitStatus::CompileFailed;
-            reports.push(FunctionReport {
-                unit,
-                verdict: attempt.verdict.unwrap_or(ferrite::models::Verdict {
-                    kind: ferrite::models::VerdictKind::CompileFailed,
-                    assurance_level: None,
-                    executions: 0,
-                    coverage_c_percent: 0.0,
-                    coverage_rust_percent: 0.0,
-                    coverage_plateaued: false,
-                    miri_ok: None,
-                    counterexample: None,
-                    asan_report: None,
-                    notes: attempt.compile_result.errors.join("\n"),
-                }),
-                attempt_count: 1,
-                total_tokens: attempt.tokens,
-                total_cost_usd: attempt.cost_usd.unwrap_or(0.0),
-                total_latency_ms: attempt.latency_ms.unwrap_or(0),
-                unsafe_line_count: 0,
-            });
-            continue;
-        }
-
-        eprintln!(
-            "\x1b[1;35m[Verify]\x1b[0m Running differential fuzz campaign for '{}'...",
+            "\x1b[1;36m[Translate & Verify]\x1b[0m Processing '{}'...",
             unit.name
         );
         unit.status = UnitStatus::Verifying;
 
-        let verdict = verifier.verify(&unit, &attempt.rust_code)?;
-        unit.assurance_level = verdict.assurance_level;
-        unit.status = match verdict.kind {
+        let outcome = translator.translate_and_verify(&unit, &verifier, 2)?;
+        unit.assurance_level = outcome.verdict.assurance_level;
+        unit.status = match outcome.verdict.kind {
             ferrite::models::VerdictKind::Equivalent => UnitStatus::Verified,
             ferrite::models::VerdictKind::Diverged => UnitStatus::Diverged,
             ferrite::models::VerdictKind::CLatentBug => UnitStatus::CLatentBug,
-            _ => UnitStatus::TranslatingFailed,
+            ferrite::models::VerdictKind::CompileFailed => UnitStatus::CompileFailed,
+            ferrite::models::VerdictKind::HarnessFailed => UnitStatus::HarnessFailed,
         };
-
-        // Audit unsafe lines via syn
-        let (_, unsafe_count) =
-            ferrite::translate::validate_rust_ast(&attempt.rust_code, &unit.name)?;
 
         reports.push(FunctionReport {
             unit,
-            verdict,
-            attempt_count: 1,
-            total_tokens: attempt.tokens,
-            total_cost_usd: attempt.cost_usd.unwrap_or(0.0),
-            total_latency_ms: attempt.latency_ms.unwrap_or(0),
-            unsafe_line_count: unsafe_count,
+            verdict: outcome.verdict,
+            attempt_count: outcome.attempt_count,
+            total_tokens: outcome.total_tokens,
+            total_cost_usd: outcome.total_cost_usd,
+            total_latency_ms: outcome.total_latency_ms,
+            unsafe_line_count: outcome.unsafe_line_count,
         });
     }
 

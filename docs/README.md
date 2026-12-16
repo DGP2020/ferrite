@@ -1,8 +1,8 @@
 # Ferrite Documentation Portal
 
-Welcome to the technical documentation for **Ferrite: Verified C-to-Rust Migration Agent**.
+Welcome to the technical documentation for **Ferrite**.
 
-Ferrite automatically migrates C code to safe, idiomatic Rust one function (or cluster) at a time, accepting translations only after they survive differential fuzzing and sanitizer triage against the original C implementation.
+Ferrite translates C functions into safe Rust (validated via `syn` AST checks and `rustc`), executes the original C and candidate Rust side-by-side in a differential runner, and classifies outcomes via tri-binary triage (`Equivalent`, `Diverged`, or `CLatentBug`). By default (`--provider replay`), Ferrite runs offline using human-written reference Rust fixtures (`fixtures/replay/*.rs.md`).
 
 ---
 
@@ -17,7 +17,7 @@ flowchart TD
     PORTAL --> SPEC["Manifest &amp; CLI Specification<br/>(docs/SPECIFICATION.md)"]
     PORTAL --> EVAL["Evaluation &amp; Compliance Report<br/>(docs/EVALUATION_REPORT.md)"]
     PORTAL --> ADR["Architecture Decision Records<br/>(docs/ADR_SUMMARY.md)"]
-    PORTAL --> PLAN["Ferrite v2 Roadmap &amp; Benchmark<br/>(../ferrite-v2-plan.md)"]
+    PORTAL --> DEMO["Demo Walkthrough Script<br/>(docs/DEMO.md)"]
 ```
 
 ---
@@ -25,72 +25,48 @@ flowchart TD
 ## Core Documents
 
 ### 1. [Technical Evaluation & Compliance Report](EVALUATION_REPORT.md)
-Comprehensive audit against the 5-point automated verification checklist:
-- **30 Verified C-to-Rust Conversions** across scalars, buffers, parsers, and the real `lib_checksum` library.
-- **Unsafe Behavior Detection**: Planted C defects (`CWE-125`, `CWE-190`, `CWE-787`, `CWE-476`) and AST-level rejection of unapproved `unsafe` blocks.
-- **Differential Fuzzing Results**: 340,408 executions across 34 functions with 100% verdict match.
-- **Before/After Behavioral Comparisons**: Concrete side-by-side walkthroughs of C vs. Rust execution under boundary inputs.
-- **Documented Limitations**: Transparent disclosure of Replay Mode, Phase 1 signature boundaries, and platform sandboxing.
+Audit of Ferrite's offline Replay Mode evaluation and test suite:
+- **30 Clean Reference Conversions + 4 Planted C Bugs** verified deterministically via `ferrite bench --provider replay`.
+- **Unsafe Behavior Detection**: 4 planted C defects surfaced via tri-binary triage (ASan/UBSan on Linux, OS guard pages + `-ftrapv` on Windows), plus `syn` AST rejection of `unsafe` blocks and signature mismatches.
+- **L3 & L4 Checks**: Standalone L3 ring-buffer sequence test (`tests/stateful_test.rs`) and L4 hybrid C+Rust integration (`ferrite integrate` / `tests/lib_checksum_test.rs`).
+- **Documented Limitations**: Transparent disclosure of Replay Mode (no live LLM benchmark run yet), Phase 1 signature boundaries, and unimplemented roadmap items.
 
 ### 2. [System Architecture](ARCHITECTURE.md)
-Detailed walkthrough of the 7-stage migration pipeline:
-- **Analyze**: AST dumping (`clang -Xclang -ast-dump=json`) and feature vector extraction.
-- **Plan**: Bottom-up topological call-graph ordering and function clustering.
-- **Translate**: Dual-layer generation (idiomatic Rust + deterministic FFI companion), provider abstractions (`ReplayProvider`, `MockProvider`, `OpenAiCompatProvider`), and `syn` AST contract validation.
-- **Verify**: Differential fuzzing, ASan/UBSan instrumentation, and triage.
-- **Lift**: Verified refactoring loop eliminating remaining raw pointers.
-- **Integrate**: Source shim delegation (`ferrite_<name>`), static archive linking, and L4 project test execution (`Integrator`).
-- **Report**: Terminal summary and standalone HTML dashboards.
+Walkthrough of the implemented 7-stage migration pipeline:
+- **Analyze**: `clang -Xclang -ast-dump=json` (when `clang` is available) with lexical fallback, call-site callee extraction, and feature vectors.
+- **Plan**: Bottom-up topological ordering over extracted callees.
+- **Translate**: Safe Rust extraction, `syn` AST contract & zero-`unsafe` validation, `rustc` compile gate, and counterexample-driven repair retries (`ReplayProvider`, `MockProvider`, plain-HTTP `OpenAiCompatProvider`).
+- **Seed & Harness**: Boundary seed synthesis and deterministic C shim (with OS guard pages), unified differential runner, and standalone C/Rust triage binaries.
+- **Verify**: Differential fuzz execution, tri-binary triage (`CLatentBug` vs `Diverged`), and standalone L3 stateful ring-buffer demo (`StatefulVerifier`).
+- **Integrate**: Source shim delegation (`ferrite_<name>`), `extern "C"` Rust wrappers, and L4 original C test suite execution (`Integrator`).
+- **Report**: Terminal summary, `bench-results.json`, and standalone HTML dashboard.
 
-### 2. [Verification Engine Deep Dive](VERIFICATION_ENGINE.md)
-Comprehensive documentation of the verification engine:
-- The **Assurance Ladder** (L0 through L5 criteria).
-- **Tri-Binary Differential Triage** (C-only, Rust-only, and unified differential binaries).
-- **Harness Generation**: In-process FFI bridge, seed corpus synthesis, and coverage plateau detection.
-- **Reproduction Check**: Two-phase confirmation loop before and after LLM repair.
-- **Latent C Bug Discovery**: CWE taxonomy (CWE-787, CWE-125, CWE-416, CWE-190, CWE-476) and sanitizer backtrace archiving.
-- **Stateful API Fuzzing**: L3 opaque handle sequence fuzzing (`StatefulVerifier`).
-- **Hybrid Integration**: L4 test suite execution on migrated C libraries (`lib_checksum`).
-- **Ferrite-Bench Lite**: 34-function benchmark suite with 4 planted memory safety defects.
+### 3. [Verification Engine Deep Dive](VERIFICATION_ENGINE.md)
+- Implemented vs. planned **Assurance Ladder** (`L0`, `L2`, `L3`, `L4` implemented; `L1`, `L5` planned).
+- **Tri-Binary Differential Triage**: Unified, standalone C-only (under ASan/UBSan or `-ftrapv` + guard pages), and standalone Rust-only binaries.
+- **Repair Loop**: Retry loop with compiler/counterexample feedback and `ReplayProvider` multi-attempt fixtures.
+- **Latent C Bug Detection**: Real execution-based triage on the 4 planted defects without source-comment heuristics.
 
-### 3. [Configuration & Specification Guide](SPECIFICATION.md)
-Operational specifications for integrating Ferrite into C projects:
-- **`ferrite.toml` Manifest Schema**: Build/test commands, include directories, skip lists, and cluster definitions.
-- **`manifest.toml` Benchmark Schema**: Multi-tier benchmark definitions and expected verdict mapping.
-- **CLI Reference**: Core options (`--provider replay|mock|openai`, `--policy static|cascade`) and the `ferrite bench` subcommand.
-- **Environment Variables**: Headless configuration for CI, offline replays, and remote endpoints.
-- **Signature Scope**: Supported C-to-Rust signatures in Phase 1 vs. Phase 2 roadmap.
-- **Sandboxing & Quotas**: WSL2/Docker runtime constraints and memory limits.
+### 4. [Configuration & Specification Guide](SPECIFICATION.md)
+- **`ferrite.toml` & `manifest.toml` Schemas**
+- **CLI Reference** (`ferrite`, `ferrite bench`, `ferrite integrate`)
+- **Environment Variables** and **Phase 1 Signature Scope**
 
-### 4. [Architecture Decision Records (ADR) Summary](ADR_SUMMARY.md)
-Summary of all architectural decision records with rationale, trade-offs, and consequences:
-- **ADR 0001**: Pure Rust Core Orchestrator with Offline Python Analysis
-- **ADR 0002**: Clang JSON AST Dump for C Semantic Analysis
-- **ADR 0003**: Tri-Binary In-Process Differential Fuzzing in Linux Environment
-- **ADR 0004**: Dual-Layer Translation with Deterministic FFI Generation
-- **ADR 0005**: Source-Level Shim Injection with Per-Library `ferrite.toml` Configuration
-- **ADR 0006**: WSL2 Linux Runtime and Single-Threaded Verification Execution
-- **ADR 0007**: Phase 1 Signature Scope: Primitives, Slices, Strings, and Out-Pointers
-- **ADR 0008**: Two-Phase Reproduction Check for Counterexample Repair
-- **ADR 0009**: Project Manifest Schema (`ferrite.toml`)
-- **ADR 0010**: Fenced Markdown Code Block Contract with AST Signature Enforcement
-- **ADR 0011**: Replay Provider and Offline-First Verification Architecture
+### 5. [Architecture Decision Records (ADR) Summary](ADR_SUMMARY.md)
+Summary and current implementation status of ADRs 0001 through 0011.
 
-### 5. [Demo & Video Walkthrough Script](DEMO.md)
-3–5 minute end-to-end demonstration script covering clean migrations (`L2` & `L4`), divergence detection and repair, surfacing latent C bugs (`CLatentBug`), L3 stateful ring-buffer fuzzing, and switching from Replay Mode to Live Model Mode.
-
-### 6. [Ferrite v2 Strategic Plan & Benchmark](../ferrite-v2-plan.md)
-Project vision, competitive positioning, roadmap milestones (M1 through M4), **Ferrite-Bench** design, model routing policies, and evaluation methodology.
+### 6. [Demo & Walkthrough Script](DEMO.md)
+Reproducible commands for clean L2 migrations, L4 hybrid builds, divergence/repair, planted C bug triage, and L3 stateful ring-buffer fuzzing.
 
 ---
 
-## Quick Reference: Assurance Ladder
+## Assurance Ladder (Implemented vs. Planned)
 
 ```
-[L0] Compiles & Clippy Clean 
-  └── [L1] Passes Unit Tests (from examples/docs)
-        └── [L2] Differentially Tested (Fuzz campaign against C with coverage plateau)
-              └── [L3] Stateful Sequence Tested (Opaque handle lifecycle)
-                    └── [L4] Hybrid Integrated (Original C project test suite passes)
-                          └── [L5] Formally Bounded (Symbolic execution / Kani)
+[L0] Compiles (rustc) & 0 unsafe AST policy    [Implemented]
+  └── [L1] Synthesized Unit Tests              [Planned / Not Implemented]
+        └── [L2] Differential Harness (10,012 deterministic runs)  [Implemented]
+              └── [L3] Stateful Ring-Buffer Demo (2,000 ops)       [Implemented in StatefulVerifier]
+                    └── [L4] Hybrid C+Rust Original Test Suite     [Implemented via `ferrite integrate`]
+                          └── [L5] Formally Bounded (Kani / KLEE)  [Planned / Not Implemented]
 ```

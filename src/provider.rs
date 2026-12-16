@@ -296,10 +296,13 @@ impl OpenAiCompatProvider {
 
     fn post_chat_completions(&self, payload: &serde_json::Value) -> anyhow::Result<String> {
         let url = format!("{}/chat/completions", self.api_base);
-        let stripped = url
-            .strip_prefix("http://")
-            .or_else(|| url.strip_prefix("https://"))
-            .unwrap_or(&url);
+        if url.starts_with("https://") {
+            anyhow::bail!(
+                "OpenAiCompatProvider supports plain HTTP (http://) endpoints only (no built-in TLS); point FERRITE_API_BASE at a local HTTP server or TLS proxy instead of '{}'",
+                url
+            );
+        }
+        let stripped = url.strip_prefix("http://").unwrap_or(&url);
         let (host_port, path) = match stripped.find('/') {
             Some(idx) => (&stripped[..idx], &stripped[idx..]),
             None => (stripped, "/chat/completions"),

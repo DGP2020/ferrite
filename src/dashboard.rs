@@ -1,6 +1,6 @@
 //! Dashboard generator for terminal and interactive HTML reporting.
 
-use crate::models::{AssuranceLevel, FunctionReport, LibraryConfig};
+use crate::models::{AssuranceLevel, FunctionReport, LibraryConfig, VerdictKind};
 use std::path::Path;
 
 pub struct Dashboard;
@@ -32,31 +32,78 @@ impl Dashboard {
         );
 
         let mut l2_count = 0;
+        let mut l3_count = 0;
+        let mut l4_count = 0;
+        let mut c_bug_count = 0;
         let mut l0_count = 0;
         let mut failed_count = 0;
 
         for rep in reports {
-            match rep.verdict.assurance_level {
-                Some(AssuranceLevel::L2) => l2_count += 1,
-                Some(AssuranceLevel::L0) => l0_count += 1,
-                _ => failed_count += 1,
+            if rep.verdict.kind == VerdictKind::CLatentBug {
+                c_bug_count += 1;
+            } else {
+                match rep.verdict.assurance_level {
+                    Some(AssuranceLevel::L4) => l4_count += 1,
+                    Some(AssuranceLevel::L3) => l3_count += 1,
+                    Some(AssuranceLevel::L2) => l2_count += 1,
+                    Some(AssuranceLevel::L0) => l0_count += 1,
+                    _ => failed_count += 1,
+                }
             }
         }
 
+        let total = reports.len().max(1) as f64;
         println!(" Assurance Breakdown:");
-        println!("   [L2] Differentially Tested : {} (100%)", l2_count);
-        println!("   [L0] Compiles / Clippy Clean : {}", l0_count);
-        println!("   [Failed / Diverged]          : {}", failed_count);
+        println!(
+            "   [L4] Hybrid Integrated      : {} ({:.1}%)",
+            l4_count,
+            (l4_count as f64 / total) * 100.0
+        );
+        println!(
+            "   [L3] Stateful Verified      : {} ({:.1}%)",
+            l3_count,
+            (l3_count as f64 / total) * 100.0
+        );
+        println!(
+            "   [L2] Differentially Tested  : {} ({:.1}%)",
+            l2_count,
+            (l2_count as f64 / total) * 100.0
+        );
+        println!("   [C Bug] Latent C Bugs Found : {}", c_bug_count);
+        println!("   [L0] Compiles Only          : {}", l0_count);
+        println!("   [Failed / Diverged]         : {}", failed_count);
         println!(
             "================================================================================"
         );
         println!();
 
         for rep in reports {
-            let badge = match rep.verdict.assurance_level {
-                Some(AssuranceLevel::L2) => "\x1b[32m[ L2 VERIFIED ]\x1b[0m",
-                Some(AssuranceLevel::L0) => "\x1b[33m[ L0 COMPILES ]\x1b[0m",
-                _ => "\x1b[31m[ UNVERIFIED ]\x1b[0m",
+            let badge = if rep.verdict.kind == VerdictKind::CLatentBug {
+                "\x1b[35m[ C LATENT BUG ]\x1b[0m"
+            } else {
+                match rep.verdict.assurance_level {
+                    Some(AssuranceLevel::L4) => "\x1b[32m[ L4 INTEGRATED ]\x1b[0m",
+                    Some(AssuranceLevel::L3) => "\x1b[32m[ L3 STATEFUL ]\x1b[0m",
+                    Some(AssuranceLevel::L2) => "\x1b[32m[ L2 VERIFIED ]\x1b[0m",
+                    Some(AssuranceLevel::L0) => "\x1b[33m[ L0 COMPILES ]\x1b[0m",
+                    _ => "\x1b[31m[ UNVERIFIED ]\x1b[0m",
+                }
+            };
+
+            let c_cov = rep
+                .verdict
+                .coverage_c_percent
+                .map(|v| format!("{:.1}%", v))
+                .unwrap_or_else(|| "N/A".to_string());
+            let r_cov = rep
+                .verdict
+                .coverage_rust_percent
+                .map(|v| format!("{:.1}%", v))
+                .unwrap_or_else(|| "N/A".to_string());
+            let safety_note = if rep.unsafe_line_count == 0 {
+                "0 unsafe lines (Safe Rust)"
+            } else {
+                "CONTAINS UNSAFE"
             };
 
             println!("* Unit: {} {}", rep.unit.name, badge);
@@ -68,12 +115,13 @@ impl Dashboard {
                 rep.verdict.executions
             );
             println!(
-                "  Coverage    : C: {:.1}% | Rust: {:.1}% (Plateau: {})",
-                rep.verdict.coverage_c_percent,
-                rep.verdict.coverage_rust_percent,
-                rep.verdict.coverage_plateaued
+                "  Coverage    : C: {} | Rust: {} (Plateau: {})",
+                c_cov, r_cov, rep.verdict.coverage_plateaued
             );
-            println!("  Unsafe Lines: {} (100% Safe Rust)", rep.unsafe_line_count);
+            println!(
+                "  Unsafe Lines: {} ({})",
+                rep.unsafe_line_count, safety_note
+            );
             println!("  Notes       : {}", rep.verdict.notes);
             println!(
                 "--------------------------------------------------------------------------------"
@@ -91,11 +139,27 @@ impl Dashboard {
 
         let safe_lib_name = html_escape(&config.library.name);
         for rep in reports {
-            let (badge_class, badge_text) = match rep.verdict.assurance_level {
-                Some(AssuranceLevel::L2) => ("badge-l2", "L2 VERIFIED"),
-                Some(AssuranceLevel::L0) => ("badge-l0", "L0 COMPILED"),
-                _ => ("badge-failed", "UNVERIFIED"),
+            let (badge_class, badge_text) = if rep.verdict.kind == VerdictKind::CLatentBug {
+                ("badge-l0", "C LATENT BUG")
+            } else {
+                match rep.verdict.assurance_level {
+                    Some(AssuranceLevel::L4) => ("badge-l2", "L4 INTEGRATED"),
+                    Some(AssuranceLevel::L3) => ("badge-l2", "L3 STATEFUL"),
+                    Some(AssuranceLevel::L2) => ("badge-l2", "L2 VERIFIED"),
+                    Some(AssuranceLevel::L0) => ("badge-l0", "L0 COMPILED"),
+                    _ => ("badge-failed", "UNVERIFIED"),
+                }
             };
+            let rust_cov = rep
+                .verdict
+                .coverage_rust_percent
+                .map(|v| format!("{:.1}%", v))
+                .unwrap_or_else(|| "N/A".to_string());
+            let c_cov = rep
+                .verdict
+                .coverage_c_percent
+                .map(|v| format!("{:.1}%", v))
+                .unwrap_or_else(|| "N/A".to_string());
 
             cards.push_str(&format!(
                 r#"
@@ -109,8 +173,8 @@ impl Dashboard {
                         <p><strong>Rust Contract:</strong> <code>{rust_sig}</code></p>
                         <div class="stats-grid">
                             <div class="stat"><span class="label">Executions</span><span class="val">{execs}</span></div>
-                            <div class="stat"><span class="label">Rust Coverage</span><span class="val">{rust_cov:.1}%</span></div>
-                            <div class="stat"><span class="label">C Coverage</span><span class="val">{c_cov:.1}%</span></div>
+                            <div class="stat"><span class="label">Rust Coverage</span><span class="val">{rust_cov}</span></div>
+                            <div class="stat"><span class="label">C Coverage</span><span class="val">{c_cov}</span></div>
                             <div class="stat"><span class="label">Unsafe Lines</span><span class="val">{unsafe_lines}</span></div>
                         </div>
                         <p class="notes"><strong>Verification Notes:</strong> {notes}</p>
@@ -123,8 +187,8 @@ impl Dashboard {
                 c_sig = html_escape(&rep.unit.signature),
                 rust_sig = html_escape(&rep.unit.rust_contract_sig),
                 execs = rep.verdict.executions,
-                rust_cov = rep.verdict.coverage_rust_percent,
-                c_cov = rep.verdict.coverage_c_percent,
+                rust_cov = rust_cov,
+                c_cov = c_cov,
                 unsafe_lines = rep.unsafe_line_count,
                 notes = html_escape(&rep.verdict.notes),
             ));

@@ -174,4 +174,68 @@ fn verifier_triages_c_latent_bug() {
         verdict.kind,
         verdict.notes
     );
+    assert_eq!(verdict.coverage_c_percent, None);
+    assert_eq!(verdict.coverage_rust_percent, None);
+    assert_eq!(verdict.miri_ok, None);
+}
+
+#[test]
+fn verifier_triages_c_latent_bugs_without_bug_comments() {
+    let tmp = tempdir().expect("create temp dir");
+    let verifier = Verifier::new(tmp.path());
+
+    let cases = [
+        (
+            "oob_read",
+            "uint32_t oob_read(const uint8_t *buf, size_t len)",
+            "pub fn oob_read(buf: &[u8]) -> u32",
+            "uint32_t oob_read(const uint8_t *buf, size_t len) { uint32_t s = 0; for (size_t i = 0; i <= len; i++) { s += buf[i]; } return s; }",
+            "pub fn oob_read(buf: &[u8]) -> u32 { buf.iter().fold(0u32, |a, &b| a.wrapping_add(b as u32)) }",
+        ),
+        (
+            "signed_abs",
+            "int signed_abs(int x)",
+            "pub fn signed_abs(x: i32) -> i32",
+            "int signed_abs(int x) { return (x < 0) ? -x : x; }",
+            "pub fn signed_abs(x: i32) -> i32 { x.saturating_abs() }",
+        ),
+        (
+            "oob_write",
+            "void oob_write(uint8_t *buf, size_t len)",
+            "pub fn oob_write(buf: &mut [u8])",
+            "void oob_write(uint8_t *buf, size_t len) { for (size_t i = 0; i <= len; i++) { buf[i] = 0; } }",
+            "pub fn oob_write(buf: &mut [u8]) { for b in buf.iter_mut() { *b = 0; } }",
+        ),
+        (
+            "empty_head",
+            "uint32_t empty_head(const uint8_t *buf, size_t len)",
+            "pub fn empty_head(buf: &[u8]) -> u32",
+            "uint32_t empty_head(const uint8_t *buf, size_t len) { if (len == 0) return (uint32_t)buf[len]; return (uint32_t)buf[0]; }",
+            "pub fn empty_head(buf: &[u8]) -> u32 { buf.first().copied().unwrap_or(0) as u32 }",
+        ),
+    ];
+
+    for (name, sig, rust_sig, c_body, rust_code) in cases {
+        let unit = FunctionUnit {
+            id: format!("fn_{}", name),
+            name: name.into(),
+            signature: sig.into(),
+            rust_contract_sig: rust_sig.into(),
+            source_ref: "nocomment.c:1".into(),
+            source_body: c_body.into(),
+            callees: vec![],
+            features: FeatureVector::default(),
+            status: UnitStatus::Analyzed,
+            assurance_level: None,
+        };
+        let verdict = verifier.verify(&unit, rust_code).expect("verify");
+        assert_eq!(
+            verdict.kind,
+            VerdictKind::CLatentBug,
+            "Expected CLatentBug for '{}' without comments, got {:?}: {}",
+            name,
+            verdict.kind,
+            verdict.notes
+        );
+    }
 }

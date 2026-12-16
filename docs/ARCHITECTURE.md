@@ -1,174 +1,117 @@
 # Ferrite System Architecture
 
-Ferrite is an automated, model-agnostic C-to-Rust migration agent that operates under a strict principle: **The LLM proposes; a deterministic verification engine disposes.**
+Ferrite is an execution-verified C-to-Rust migration agent that operates under a strict principle: **The provider proposes; a deterministic verification engine disposes.**
 
-Every claim of correctness or equivalence is backed by execution under differential fuzzing, compiler sanitizers, and integration test suites—never by LLM self-evaluation.
+Every claim of equivalence or latent defect exposure comes from compiling and executing C and Rust code—never from model self-evaluation.
 
 ---
 
 ## 1. High-Level Architecture
 
-The Ferrite pipeline processes C codebases function-by-function (or cluster-by-cluster) along a 7-stage deterministic pipeline.
+Ferrite processes C codebases function-by-function along a **7-stage implemented pipeline**:
 
 ```mermaid
 flowchart TD
-    C_SRC["C Source Files + compile_commands.json"] --> S1["1. ANALYZE<br/>(Clang AST Dump &amp; Feature Extraction)"]
-    S1 --> S2["2. PLAN<br/>(Call-Graph Topological Sort &amp; Clustering)"]
-    S2 --> S3["3. TRANSLATE<br/>(Dual-Layer: Safe Rust + Deterministic FFI)"]
-    S3 --> S4{"4. VERIFY<br/>(Tri-Binary Differential Fuzzing)"}
-    
-    S4 -- "Mismatch (C Clean)" --> REP["Repair Loop<br/>(Reproduction Check)"]
+    C_SRC["C Source Files + ferrite.toml"] --> S1["1. ANALYZE<br/>(Clang JSON AST / Lexical Fallback &amp; Callees)"]
+    S1 --> S2["2. PLAN<br/>(Bottom-Up Topological Sort)"]
+    S2 --> S3["3. TRANSLATE<br/>(Provider + syn Contract &amp; Unsafe Audit + rustc Gate)"]
+    S3 --> S4["4. SEED &amp; HARNESS<br/>(Boundary Seeds + Guard-Paged C Shim + Tri-Binary Sources)"]
+    S4 --> S5{"5. VERIFY<br/>(Differential Runner + Tri-Binary Triage)"}
+
+    S5 -- "Mismatch (C Clean)" --> REP["Repair Retry Loop<br/>(Counterexample Feedback)"]
     REP --> S3
-    
-    S4 -- "C Crashes / UB" --> BUG["Latent C Bug Triaged<br/>(ASan/UBSan Finding)"]
-    
-    S4 -- "Equivalent (L2 Verified)" --> S5["5. LIFT<br/>(Verified Unsafe-to-Safe Refactoring)"]
-    S5 --> S6["6. INTEGRATE<br/>(Source Shim Injection &amp; L4 Project Tests)"]
-    S6 --> S7["7. REPORT<br/>(Terminal &amp; Standalone HTML Dashboard)"]
-    
-    subgraph Routing ["Intelligence &amp; Cost Control"]
-        MP["Model Policy<br/>(Static / Cascade / Predictive)"]
-        PL["Provider Layer<br/>(Anthropic / OpenAI-compatible / Google / Local)"]
+
+    S5 -- "C Crashes / Sanitizer / Trap" --> BUG["CLatentBug Verdict<br/>(Safe Rust vs Faulting C)"]
+    S5 -- "Equivalent (L2)" --> S6["6. INTEGRATE<br/>(ferrite_&lt;name&gt; C Shims &amp; L4 Test Suite)"]
+    S6 --> S7["7. REPORT<br/>(Terminal, bench-results.json &amp; HTML Dashboard)"]
+
+    subgraph Routing ["Model Policy &amp; Provider Layer"]
+        MP["ModelPolicy<br/>(StaticPolicy / CascadePolicy)"]
+        PL["LlmProvider<br/>(ReplayProvider / MockProvider / OpenAiCompatProvider)"]
     end
-    
+
+    PL --> MP
     MP --> S3
     MP --> REP
-    PL --> MP
 ```
 
 ---
 
-## 2. The 7 Pipeline Stages
+## 2. The 7 Implemented Pipeline Stages
 
 ### Stage 1: Analyze (`src/analyze.rs`)
-- **Inputs**: C source files, include headers, and optional `compile_commands.json`.
-- **Mechanism (ADR 0002)**: Invokes `clang -Xclang -ast-dump=json` filtered to translation-unit-local nodes, supplemented by `clang -E -dM` for macro expansion.
-- **Feature Extraction**: Extracts a compact `FeatureVector` for each function:
-  - Pointer arithmetic operations, dynamic memory (`malloc`/`free`) counts.
-  - Buffer-length pairs, structs, unions, bitfields, function pointers, varargs.
-  - Control flow complexity (loops, recursion, cyclomatic depth).
-- **Output**: Set of `MigrationUnit` instances with declared C signatures and deterministically formulated Rust signature contracts (ADR 0007).
+- **Inputs**: C source files or directories (`--source-dir` or `ferrite.toml` `source_files`).
+- **Mechanism (ADR 0002)**: Invokes `clang -Xclang -ast-dump=json -fsyntax-only` when `clang` is available on `PATH`, filtering AST declarations to the target file and counting AST nodes/callees (`CallExpr` -> `DeclRefExpr`). When `clang` is absent, falls back to the built-in lexical C extractor with call-site callee detection.
+- **Feature Extraction**: Populates `FeatureVector` (`pointer_op_count`, `buffer_length_pairs`, `ast_node_count`, `line_count`, `has_loops`, `has_pointers`, `has_strings`, `has_out_params`, `harnessable`, `callee_count`).
+- **Output**: `MigrationUnit` values with declared C signatures and deterministic Rust signature contracts (ADR 0007).
 
 ### Stage 2: Plan (`src/plan.rs`)
-- **Topological Ordering**: Computes a bottom-up call graph. Leaf functions (dependencies) are prioritized and translated first, ensuring callee Rust contracts are available when translating callers.
-- **Clustering**: Groups functions that share private structs or internal state into composite `MigrationUnit` clusters.
-- **Contract Formulation**: Defines strict parameter mappings (e.g., `(int *arr, int len)` $\rightarrow$ `&[i32]` or `&mut [i32]`, scalar out-pointers $\rightarrow$ `Result<T, E>` or tuple returns).
+- **Topological Ordering**: `Planner::order` performs a depth-first bottom-up topological sort using extracted `callees`, scheduling callees before callers.
+- **Note on Clustering**: `ferrite.toml` parses optional `[clusters]` configuration, while Phase 1 migration operates per-function `MigrationUnit`.
 
-### Stage 3: Translate (`src/translate.rs`, `src/provider.rs`)
-- **Dual-Layer Architecture (ADR 0004)**:
-  1. **Idiomatic Safe Rust**: The model generates memory-safe, idiomatic Rust with 0 `unsafe` blocks.
-  2. **Deterministic FFI Companion**: Ferrite automatically templates an `extern "C"` wrapper (`ferrite_<name>`) that translates C-ABI pointers and lengths into safe Rust types and back.
+### Stage 3: Translate (`src/translate.rs`, `src/provider.rs`, `src/policy.rs`)
 - **Provider Abstraction (ADR 0001, ADR 0011)**:
-  - **`ReplayProvider` (Default / Offline)**: Loads human-written reference translations from `fixtures/replay/<fn_name>.rs.md`. Enables deterministic zero-API-cost benchmarking, test automation, and offline video demos.
-  - **`MockProvider`**: Built-in canned responses for unit tests and vertical slice development.
-  - **`OpenAiCompatProvider`**: Connects to remote or local HTTP completions endpoints (e.g. Ollama, vLLM, Nebius Token Factory) with token usage tracking, latency recording, and budget caps.
-- **AST Contract Enforcement (ADR 0010)**:
-  - Models return a single fenced ````rust```` code block.
-  - The AST is validated using `syn` before any compilation attempt to verify:
-    - The declared function name and signature strictly match the planned contract.
-    - An audit count of `unsafe` blocks is performed.
-- **Idiom Memory**: Verified translation pairs are cached and indexed as few-shot exemplars for similar downstream functions.
+  - **`ReplayProvider` (Default / Offline)**: Loads human-written reference Rust translations from `fixtures/replay/<fn_name>.rs.md`, with multi-attempt repair fixtures (`<fn_name>.attempt1.rs.md`).
+  - **`MockProvider`**: In-memory canned responses for deterministic unit tests.
+  - **`OpenAiCompatProvider`**: Plain-HTTP (`http://`) client (`POST {base}/chat/completions`) with retries, timeout, token/latency parsing, and USD budget cap. (HTTPS requires a local TLS proxy; Anthropic/Google native adapters are not implemented.)
+- **AST Contract & Safety Enforcement (ADR 0010)**:
+  - Extracts a fenced ````rust```` code block (`extract_rust_code`).
+  - Parses with `syn` (`validate_rust_contract`) to verify `pub` visibility, matching function name, parameter types, return type, and **0 `unsafe` items/blocks** before running `rustc --crate-type lib --emit=metadata`.
+- **Policy & Repair Loop (ADR 0008)**:
+  - `StaticPolicy` and `CascadePolicy` (`Nano` -> `Super` -> `Ultra`) select tiers across initial translation and repair retries (`Translator::translate_and_verify`).
+  - *Planned / Not Implemented*: `PredictivePolicy`, `Idiom Memory`, and a separate `Lift` stage are future work.
 
-### Stage 4: Verify (`src/verify.rs`)
-The deterministic core of Ferrite. No translation is accepted without passing differential execution.
-- **Gate 1**: Strict `rustc` compilation and `clippy` validation (L0).
-- **Gate 2**: Template-based harness generation linking C shim and Rust translation in-process.
-- **Gate 3**: Tri-Binary triage (ADR 0003) under AddressSanitizer (ASan) and UndefinedBehaviorSanitizer (UBSan).
-- **Gate 4**: Two-phase reproduction check (ADR 0008) before and after model repairs.
+### Stage 4: Seed & Harness (`src/verify/harness/gen.rs`)
+- **Seed Corpus**: Writes boundary seed artifacts under `<work_dir>/harnesses/<fn_name>/corpus/`.
+- **Deterministic Harness Generation (ADR 0004, ADR 0007)**:
+  - Emits `<fn_name>_shim.c` wrapping slice buffers with OS guard pages (`VirtualAlloc`/`VirtualProtect` on Windows, `mmap`/`mprotect` on POSIX) so out-of-bounds reads/writes immediately trigger a hardware fault.
+  - Emits three executable sources for Tri-Binary Triage:
+    1. `<fn_name>_fuzz.rs`: Unified differential runner executing 10,012 deterministic boundary + PRNG inputs against both Rust and C.
+    2. `<fn_name>_c_only.c`: Standalone C driver using the identical input sequence.
+    3. `<fn_name>_rust_only.rs`: Standalone Rust driver using the identical input sequence.
 
-### Stage 5: Lift (`src/models.rs`)
-- Verified refactoring loop that progressively eliminates raw pointers, unbounded indices, or remaining `unsafe` blocks.
-- **Invariant**: Each lifting step must re-pass L2 differential fuzzing before being committed. Any regression aborts the lift and retains the verified predecessor.
+### Stage 5: Verify (`src/verify.rs`, `src/verify/stateful.rs`)
+- **Gate 1**: `rustc --crate-type lib --emit=metadata` compile gate (`L0`). (Repository-wide `cargo clippy --all-targets -- -D warnings` runs in CI.)
+- **Gate 2**: Unified differential runner execution with a 10-second wall-clock timeout.
+- **Gate 3**: **Tri-Binary Triage (ADR 0003)** on any mismatch or crash:
+  - Compiles and runs the standalone Rust-only binary with debug assertions.
+  - Compiles and runs the standalone C-only binary with `-fsanitize=address,undefined -fno-omit-frame-pointer -g` when supported by the C compiler (e.g. Linux CI / Docker), falling back to `-ftrapv` plus OS guard pages when sanitizer runtimes are absent (e.g. Windows MinGW).
+  - If standalone C faults/aborts while standalone Rust succeeds, the verdict is `VerdictKind::CLatentBug`; if both execute cleanly with different outputs (or Rust panics), the verdict is `VerdictKind::Diverged`.
+- **Stateful L3 Demo (`src/verify/stateful.rs`)**: `StatefulVerifier::verify_ringbuffer_l3` exercises a standalone opaque C `CRingBuf` handle vs `RustRingBuf` across 2,000 randomized `Push`/`Pop`/`Len`/`IsEmpty`/`Clear` operations (`tests/stateful_test.rs`).
 
-### Stage 6: Integrate (`src/integrate.rs`, ADR 0005)
-- **Source-Level Shim Injection**:
-  - In the original C codebase, the target C function body is replaced with an injection shim that forwards arguments to the exported `ferrite_<name>` companion symbol.
-- **Hybrid Library Orchestration (`Integrator`)**:
-  - Compiles the translated Rust code into a static archive (`libferrite_<name>.a`).
-  - Synthesizes `ferrite_shims.c` delegating callers to the Rust implementation.
-  - Links both into a unified hybrid library using the configuration in `ferrite.toml` (ADR 0009).
-- **L4 Test Suite Verification**:
-  - Executes the target project's original test suite (e.g. `test_checksum.c`) against the hybrid binary.
-  - Successfully running existing test vectors promotes functions to **`AssuranceLevel::L4`**.
+### Stage 6: Integrate (`src/integrate.rs`, ADR 0005, ADR 0009)
+- **Source-Level Delegation Shims & FFI Exports**:
+  - `Integrator::migrate_and_verify_l4` translates and L2-verifies every function in `ferrite.toml`, generates `ferrite_<name>` C delegation shims and `#[no_mangle] pub extern "C" fn ferrite_<name>` Rust wrappers, compiles and links them against the library's C test file (discovered from `test_cmd` or `test_*.c`), and promotes units to **`AssuranceLevel::L4`** when the C test suite passes (`ferrite integrate`).
 
-### Stage 7: Report (`src/dashboard.rs`)
-- **Terminal Summary**: Concise ANSI-colored terminal overview of assurance tiers, execution counts, coverage percentages, and triage outcomes.
-- **Standalone HTML Dashboard**: Self-contained single-file HTML report featuring:
-  - Interactive status badges per `MigrationUnit` (L0 to L4).
-  - Differential fuzz execution tallies and coverage progress.
-  - Sanitizer backtraces for triaged latent C bugs.
-  - Side-by-side C source vs. Rust contract view.
+### Stage 7: Report (`src/dashboard.rs`, `src/bench.rs`)
+- **Terminal Dashboard**: ANSI summary showing assurance breakdown (`L4`, `L3`, `L2`, `CLatentBug`, `L0`, `Failed`), execution counts, and unsafe line counts.
+- **HTML Dashboard (`dashboard.html`)**: Standalone dark-mode HTML report with HTML-escaped unit cards (unmeasured `coverage` and `miri_ok` display as `N/A`).
+- **Benchmark Output (`bench-results.json`)**: Structured JSON results and ASCII leaderboard table from `ferrite bench`.
 
 ---
 
-## 3. Data Flow & Sequence
-
-The following sequence illustrates the verification and triage loop for each `MigrationUnit`:
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor CLI as Orchestrator
-    participant Analyzer as Analyzer (Clang AST)
-    participant Planner as Planner
-    participant Policy as Model Policy
-    participant LLM as Provider Layer
-    participant Verifier as Differential Verifier
-    participant Dashboard as Dashboard
-
-    CLI->>Analyzer: analyze_dir(source_path)
-    Analyzer-->>CLI: Vec<MigrationUnit>
-    CLI->>Planner: order(units)
-    Planner-->>CLI: planned_units (bottom-up)
-
-    loop For each MigrationUnit
-        CLI->>Policy: select_tier(unit, stage, history)
-        Policy-->>CLI: Tier (Nano / Super / Ultra)
-        CLI->>LLM: prompt(signature, contract, C body)
-        LLM-->>CLI: fenced rust_code
-        CLI->>CLI: validate_rust_ast(syn)
-        
-        CLI->>Verifier: verify(unit, rust_code)
-        
-        alt Equivalence Confirmed
-            Verifier-->>CLI: Verdict::Equivalent (L2)
-        else Translation Divergence (C Clean)
-            Verifier-->>CLI: Verdict::Diverged (counterexample)
-            CLI->>Verifier: run_reproduction_check(counterexample)
-            CLI->>LLM: repair_prompt(counterexample, diff)
-        else C Memory Defect Triggered (ASan Crash)
-            Verifier-->>CLI: Verdict::CLatentBug (asan_report)
-        end
-        
-        CLI->>Dashboard: record_report(FunctionReport)
-    end
-
-    CLI->>Dashboard: render_terminal() & write_html()
-```
-
----
-
-## 4. Subsystem Components
+## 3. Subsystem Components
 
 | Module | Primary Responsibility | Associated ADRs |
 | :--- | :--- | :--- |
-| [`src/models.rs`](file:///c:/Users/danie/Documents/competition%20code/ferrite/src/models.rs) | Domain entities (`MigrationUnit`, `Verdict`, `AssuranceLevel`, `LibraryConfig`) | ADR 0007, ADR 0009 |
-| [`src/analyze.rs`](file:///c:/Users/danie/Documents/competition%20code/ferrite/src/analyze.rs) | C lexical/AST analysis, function extraction, feature calculation | ADR 0002, ADR 0007 |
-| [`src/plan.rs`](file:///c:/Users/danie/Documents/competition%20code/ferrite/src/plan.rs) | Bottom-up topological scheduling based on call-graph dependencies | ADR 0007 |
-| [`src/translate.rs`](file:///c:/Users/danie/Documents/competition%20code/ferrite/src/translate.rs) | Dual-layer generation, prompt assembly, and `syn` AST contract validation | ADR 0004, ADR 0010 |
-| [`src/provider.rs`](file:///c:/Users/danie/Documents/competition%20code/ferrite/src/provider.rs) | Model provider abstraction: `ReplayProvider`, `MockProvider`, and `OpenAiCompatProvider` | ADR 0001, ADR 0011 |
-| [`src/verify.rs`](file:///c:/Users/danie/Documents/competition%20code/ferrite/src/verify.rs) | Harness generation, clang/rustc compilation, differential fuzz campaign, triage | ADR 0003, ADR 0006, ADR 0008 |
-| [`src/verify/stateful.rs`](file:///c:/Users/danie/Documents/competition%20code/ferrite/src/verify/stateful.rs) | Stateful API sequence fuzzing on opaque handles (L3 assurance verification) | ADR 0003 |
-| [`src/integrate.rs`](file:///c:/Users/danie/Documents/competition%20code/ferrite/src/integrate.rs) | Hybrid build orchestration, `ferrite_<name>` source-level shims, and L4 test suite execution | ADR 0005, ADR 0009 |
-| [`src/bench.rs`](file:///c:/Users/danie/Documents/competition%20code/ferrite/src/bench.rs) | Ferrite-Bench Lite runner, expectation matching, and ANSI leaderboard generation | ADR 0011 |
-| [`src/policy.rs`](file:///c:/Users/danie/Documents/competition%20code/ferrite/src/policy.rs) | Cost-quality routing: `StaticPolicy`, `CascadePolicy`, and `PredictivePolicy` | ADR 0001 |
-| [`src/dashboard.rs`](file:///c:/Users/danie/Documents/competition%20code/ferrite/src/dashboard.rs) | Terminal rendering and interactive standalone HTML report generation | ADR 0001 |
+| [`src/models.rs`](../src/models.rs) | Domain entities (`MigrationUnit`, `Verdict`, `AssuranceLevel`, `LibraryConfig`) | ADR 0007, ADR 0009 |
+| [`src/analyze.rs`](../src/analyze.rs) | Clang JSON AST (`clang -Xclang -ast-dump=json`) + lexical fallback, callees, features | ADR 0002, ADR 0007 |
+| [`src/plan.rs`](../src/plan.rs) | Bottom-up topological scheduling over `callees` | ADR 0007 |
+| [`src/translate.rs`](../src/translate.rs) | Prompt/repair loop, `syn` contract + zero-`unsafe` validation, `rustc` gate | ADR 0004, ADR 0008, ADR 0010 |
+| [`src/provider.rs`](../src/provider.rs) | `ReplayProvider`, `MockProvider`, and plain-HTTP `OpenAiCompatProvider` | ADR 0001, ADR 0011 |
+| [`src/verify.rs`](../src/verify.rs) | Differential campaign and Tri-Binary Triage (`runner`, `c_only`, `rust_only`) | ADR 0003, ADR 0006 |
+| [`src/verify/harness/gen.rs`](../src/verify/harness/gen.rs) | Guard-paged C shims and unified/standalone harness generation | ADR 0004, ADR 0007 |
+| [`src/verify/stateful.rs`](../src/verify/stateful.rs) | Standalone L3 stateful ring-buffer sequence verifier (`StatefulVerifier`) | ADR 0003 |
+| [`src/integrate.rs`](../src/integrate.rs) | Hybrid C+Rust `ferrite_<name>` shims and L4 test suite execution (`Integrator`) | ADR 0005, ADR 0009 |
+| [`src/bench.rs`](../src/bench.rs) | Ferrite-Bench Lite runner, expectation matching, and leaderboard | ADR 0011 |
+| [`src/policy.rs`](../src/policy.rs) | `StaticPolicy` and `CascadePolicy` tier routing | ADR 0001 |
+| [`src/dashboard.rs`](../src/dashboard.rs) | Terminal rendering and standalone HTML report generation | ADR 0001 |
 
 ---
 
-## 5. Architectural Invariants
+## 4. Architectural Invariants
 
-1. **Deterministic Authority**: The model never grades itself. Equivalence is declared solely through compiler success, differential fuzzing without mismatch, and test pass rates.
-2. **Safe by Construction**: LLMs generate safe Rust code. FFI boundary conversions (`unsafe extern "C"`) are generated by deterministic templates, isolating unsafe surface area.
-3. **No Mismatch Ignored**: Any execution deviation between C and Rust triggers automated tri-binary triage to isolate whether the fault is in the translation or latent in the original C.
-4. **Isolated Workspaces**: All compilation, fuzzing, and execution happen in isolated working directories (`ferrite-out/<fn_name>`) with resource and timeout boundaries.
+1. **Deterministic Authority**: Equivalence is decided strictly by compilation and execution, never by LLM self-grading.
+2. **Safe by Construction**: Candidate Rust translations containing `unsafe` items/blocks are rejected by `syn` AST inspection before compilation; FFI pointer marshaling lives solely in deterministically generated wrappers (`src/integrate.rs`).
+3. **Honest Telemetry**: Unmeasured metrics (`coverage_c_percent`, `coverage_rust_percent`, `miri_ok`) are stored as `None` (`null` in JSON) and displayed as `N/A`, never fabricated.
+4. **Isolated Workspaces**: Generated shims, harnesses, and reports are written under `work_dir` (default `ferrite-out/`) with a 10-second execution timeout per differential run.

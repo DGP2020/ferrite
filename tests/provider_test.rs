@@ -136,3 +136,101 @@ fn test_openai_compat_provider_against_local_server() {
     assert_eq!(tokens.completion, 15);
     assert_eq!(tokens.total, 40);
 }
+
+#[test]
+fn test_openai_compat_provider_rejects_https_without_tls() {
+    use ferrite::provider::OpenAiCompatProvider;
+    let provider = OpenAiCompatProvider::new("https://api.example.com/v1", "k", "m");
+    let req = CompletionRequest {
+        function_name: Some("add".to_string()),
+        prompt: "Translate add".to_string(),
+        model: None,
+        temperature: 0.0,
+        max_tokens: 64,
+    };
+    let err = provider
+        .complete_request(&req)
+        .expect_err("https without TLS must error explicitly");
+    assert!(err.to_string().contains("plain HTTP"));
+}
+
+#[test]
+fn test_translator_rejects_unsafe_and_contract_mismatch_and_repairs_divergence() {
+    use ferrite::models::{FeatureVector, MigrationUnit, UnitStatus};
+    use ferrite::policy::CascadePolicy;
+    use ferrite::translate::Translator;
+    use ferrite::verify::Verifier;
+    use std::sync::Arc;
+
+    let tmp = tempdir().expect("tempdir");
+    let replay_dir = tmp.path().join("replay");
+    std::fs::create_dir_all(&replay_dir).expect("mkdir replay");
+
+    let unit = MigrationUnit {
+        id: "fn_inc".into(),
+        name: "inc".into(),
+        signature: "int inc(int x)".into(),
+        rust_contract_sig: "pub fn inc(x: i32) -> i32".into(),
+        source_ref: "inc.c:1".into(),
+        source_body: "int inc(int x) { return x + 1; }".into(),
+        callees: vec![],
+        features: FeatureVector::default(),
+        status: UnitStatus::Analyzed,
+        assurance_level: None,
+    };
+
+    // 1. Reject unsafe Rust
+    let unsafe_provider = Arc::new(MockProvider::new().with_response(
+        "inc",
+        "```rust\npub fn inc(x: i32) -> i32 { unsafe { x.wrapping_add(1) } }\n```",
+    ));
+    let unsafe_translator = Translator::new(CascadePolicy::default(), unsafe_provider);
+    let unsafe_attempt = unsafe_translator
+        .translate_one(&unit, &[])
+        .expect("translate");
+    assert!(!unsafe_attempt.compile_result.ok);
+    assert!(unsafe_attempt
+        .compile_result
+        .errors
+        .join("\n")
+        .contains("unsafe"));
+
+    // 2. Reject mismatched signature contract
+    let bad_sig_provider = Arc::new(MockProvider::new().with_response(
+        "inc",
+        "```rust\npub fn inc(x: i64) -> i64 { x.wrapping_add(1) }\n```",
+    ));
+    let sig_translator = Translator::new(CascadePolicy::default(), bad_sig_provider);
+    let sig_attempt = sig_translator.translate_one(&unit, &[]).expect("translate");
+    assert!(!sig_attempt.compile_result.ok);
+    assert!(sig_attempt
+        .compile_result
+        .errors
+        .join("\n")
+        .contains("Parameter 0 type mismatch"));
+
+    // 3. Multi-attempt repair loop using ReplayProvider (.attempt1.rs.md -> .rs.md)
+    std::fs::write(
+        replay_dir.join("inc.attempt1.rs.md"),
+        "```rust\npub fn inc(x: i32) -> i32 { x.wrapping_sub(1) }\n```\n",
+    )
+    .expect("write attempt1");
+    std::fs::write(
+        replay_dir.join("inc.rs.md"),
+        "```rust\npub fn inc(x: i32) -> i32 { x.wrapping_add(1) }\n```\n",
+    )
+    .expect("write final");
+
+    let replay = Arc::new(ReplayProvider::new(&replay_dir));
+    let translator = Translator::new(CascadePolicy::default(), replay);
+    let verifier = Verifier::new(tmp.path());
+    let outcome = translator
+        .translate_and_verify(&unit, &verifier, 2)
+        .expect("repair loop succeeds");
+
+    assert_eq!(outcome.attempt_count, 2);
+    assert_eq!(
+        outcome.verdict.kind,
+        ferrite::models::VerdictKind::Equivalent
+    );
+}

@@ -5,7 +5,7 @@ use crate::models::{AssuranceLevel, FunctionReport, LibraryConfig, UnitStatus, V
 use crate::plan::Planner;
 use crate::policy::StaticPolicy;
 use crate::provider::LlmProvider;
-use crate::translate::{validate_rust_ast, Translator};
+use crate::translate::Translator;
 use crate::verify::harness::gen::{ParamSpec, SignatureSpec};
 use crate::verify::{find_c_compiler, Verifier};
 use std::path::{Path, PathBuf};
@@ -65,17 +65,17 @@ impl Integrator {
         );
 
         for mut unit in units {
-            let attempt = translator.translate_one(&unit, &[])?;
-            if !attempt.compile_result.ok {
+            let outcome = translator.translate_and_verify(&unit, &verifier, 2)?;
+            if !outcome.attempt.compile_result.ok {
                 anyhow::bail!(
-                    "Failed to compile translation for '{}' in '{}'",
+                    "Failed to compile translation for '{}' in '{}': {}",
                     unit.name,
-                    config.library.name
+                    config.library.name,
+                    outcome.attempt.compile_result.errors.join("; ")
                 );
             }
 
-            let (_, unsafe_count) = validate_rust_ast(&attempt.rust_code, &unit.name)?;
-            let verdict = verifier.verify(&unit, &attempt.rust_code)?;
+            let verdict = outcome.verdict;
             if verdict.kind != VerdictKind::Equivalent {
                 anyhow::bail!(
                     "Unit '{}' failed L2 differential verification: {:?}",
@@ -88,7 +88,7 @@ impl Integrator {
             c_shim_bodies.push_str(&generate_c_delegation_shim(&spec));
             c_shim_bodies.push('\n');
 
-            rust_ffi_module.push_str(&attempt.rust_code);
+            rust_ffi_module.push_str(&outcome.attempt.rust_code);
             rust_ffi_module.push('\n');
             rust_ffi_module.push_str(&generate_rust_ffi_companion(&spec));
             rust_ffi_module.push('\n');
@@ -99,24 +99,24 @@ impl Integrator {
             function_reports.push(FunctionReport {
                 unit,
                 verdict,
-                attempt_count: 1,
-                total_tokens: attempt.tokens,
-                total_cost_usd: attempt.cost_usd.unwrap_or(0.0),
-                total_latency_ms: attempt.latency_ms.unwrap_or(0),
-                unsafe_line_count: unsafe_count,
+                attempt_count: outcome.attempt_count,
+                total_tokens: outcome.total_tokens,
+                total_cost_usd: outcome.total_cost_usd,
+                total_latency_ms: outcome.total_latency_ms,
+                unsafe_line_count: outcome.unsafe_line_count,
             });
         }
 
         let hybrid_dir = self.work_dir.join("hybrid_l4");
         std::fs::create_dir_all(&hybrid_dir)?;
 
-        let c_shim_path = hybrid_dir.join("checksum_hybrid_shim.c");
+        let c_shim_path = hybrid_dir.join(format!("{}_hybrid_shim.c", config.library.name));
         let rust_ffi_path = hybrid_dir.join("ferrite_hybrid_runner.rs");
         std::fs::write(&c_shim_path, &c_shim_bodies)?;
 
-        // Build hybrid test runner: compile original C test file (`test_checksum.c` with `main` renamed to `c_test_main`)
-        // + C source shim (`checksum_hybrid_shim.c`) linked into Rust binary providing `ferrite_<name>` symbols.
-        let orig_test_c = std::fs::read_to_string(lib_dir.join("test_checksum.c"))?;
+        // Locate original C test file from `config.library.test_cmd` or fallback to `test_*.c` in `lib_dir`
+        let test_c_src = resolve_c_test_file(lib_dir, config.library.test_cmd.as_deref())?;
+        let orig_test_c = std::fs::read_to_string(&test_c_src)?;
         let patched_test_c = orig_test_c.replace("int main(", "int c_test_main(");
         let test_c_path = hybrid_dir.join("test_suite_wrapped.c");
         std::fs::write(&test_c_path, patched_test_c)?;
@@ -303,5 +303,30 @@ pub extern "C" fn ferrite_{name}({extern_params}){extern_ret} {{
         extern_ret = extern_ret,
         conv_lines = conv_lines,
         call_args = call_args.join(", ")
+    )
+}
+
+fn resolve_c_test_file(lib_dir: &Path, test_cmd: Option<&str>) -> anyhow::Result<PathBuf> {
+    if let Some(cmd) = test_cmd {
+        for token in cmd.split_whitespace() {
+            if token.ends_with(".c") {
+                let candidate = lib_dir.join(token);
+                if candidate.exists() && token.contains("test") {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(lib_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("test_") && name.ends_with(".c") {
+                return Ok(entry.path());
+            }
+        }
+    }
+    anyhow::bail!(
+        "Could not locate C test harness file (e.g. test_*.c) in '{}'",
+        lib_dir.display()
     )
 }

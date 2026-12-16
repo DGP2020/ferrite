@@ -1,3 +1,3 @@
-# Tri-Binary In-Process Differential Fuzzing in Linux Environment
+# Tri-Binary In-Process Differential Triage
 
-Differential fuzzing requires high execution throughput that subprocess IPC cannot deliver, but `cargo-fuzz` and AddressSanitizer are unreliable under native Windows. We run the verification engine inside Linux (WSL2 or Docker), building three distinct binaries (C-only, Rust-only, and unified differential) to definitively triage crashes between C latent bugs, translation divergences, and harness errors.
+Differential testing requires high execution throughput that subprocess IPC cannot deliver, while `cargo-fuzz` and AddressSanitizer runtimes are not uniformly available under Windows MinGW. Ferrite runs a unified in-process differential binary (with OS guard-page slice protection) across 10,012 deterministic boundary and PRNG inputs, and on any failure compiles and executes standalone Rust-only and C-only binaries (the latter using `-fsanitize=address,undefined` on Linux/Docker/CI or `-ftrapv` + guard pages when sanitizer runtimes are absent) to triage translation divergences from latent C defects.

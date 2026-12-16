@@ -121,8 +121,8 @@ pub struct CompileResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FuzzResult {
     pub executions: u64,
-    pub coverage_c_percent: f64,
-    pub coverage_rust_percent: f64,
+    pub coverage_c_percent: Option<f64>,
+    pub coverage_rust_percent: Option<f64>,
     pub coverage_plateaued: bool,
     pub miri_ok: Option<bool>,
     pub min_counterexample: Option<Vec<u8>>,
@@ -134,8 +134,8 @@ pub struct Verdict {
     pub kind: VerdictKind,
     pub assurance_level: Option<AssuranceLevel>,
     pub executions: u64,
-    pub coverage_c_percent: f64,
-    pub coverage_rust_percent: f64,
+    pub coverage_c_percent: Option<f64>,
+    pub coverage_rust_percent: Option<f64>,
     pub coverage_plateaued: bool,
     pub miri_ok: Option<bool>,
     pub counterexample: Option<Vec<u8>>,

@@ -12,6 +12,8 @@ pub struct Verifier {
 pub struct HarnessArtifacts {
     pub fuzz_target: PathBuf,
     pub c_shim: PathBuf,
+    pub c_only_target: PathBuf,
+    pub rust_only_target: PathBuf,
     pub seed_corpus: PathBuf,
 }
 
@@ -37,8 +39,8 @@ impl Verifier {
                 kind: VerdictKind::CompileFailed,
                 assurance_level: None,
                 executions: 0,
-                coverage_c_percent: 0.0,
-                coverage_rust_percent: 0.0,
+                coverage_c_percent: None,
+                coverage_rust_percent: None,
                 coverage_plateaued: false,
                 miri_ok: None,
                 counterexample: None,
@@ -59,8 +61,8 @@ impl Verifier {
                     kind: VerdictKind::HarnessFailed,
                     assurance_level: Some(AssuranceLevel::L0),
                     executions: 0,
-                    coverage_c_percent: 0.0,
-                    coverage_rust_percent: 0.0,
+                    coverage_c_percent: None,
+                    coverage_rust_percent: None,
                     coverage_plateaued: false,
                     miri_ok: None,
                     counterexample: None,
@@ -119,7 +121,7 @@ impl Verifier {
 
     fn run_differential_campaign(
         &self,
-        unit: &MigrationUnit,
+        _unit: &MigrationUnit,
         _rust_code: &str,
         harness: &HarnessArtifacts,
     ) -> anyhow::Result<Verdict> {
@@ -148,8 +150,8 @@ impl Verifier {
                 kind: VerdictKind::HarnessFailed,
                 assurance_level: Some(AssuranceLevel::L0),
                 executions: 0,
-                coverage_c_percent: 0.0,
-                coverage_rust_percent: 0.0,
+                coverage_c_percent: None,
+                coverage_rust_percent: None,
                 coverage_plateaued: false,
                 miri_ok: None,
                 counterexample: None,
@@ -173,6 +175,9 @@ impl Verifier {
             .arg(format!("-Clink-arg={}", c_obj.display()))
             .arg("-o")
             .arg(&runner_bin);
+        if cfg!(windows) {
+            rustc_cmd.arg("-Clink-arg=-lkernel32");
+        }
 
         let rustc_res = rustc_cmd.output();
         if rustc_res.as_ref().is_ok_and(|o| !o.status.success()) {
@@ -183,8 +188,8 @@ impl Verifier {
                 kind: VerdictKind::HarnessFailed,
                 assurance_level: Some(AssuranceLevel::L0),
                 executions: 0,
-                coverage_c_percent: 0.0,
-                coverage_rust_percent: 0.0,
+                coverage_c_percent: None,
+                coverage_rust_percent: None,
                 coverage_plateaued: false,
                 miri_ok: None,
                 counterexample: None,
@@ -201,8 +206,8 @@ impl Verifier {
                     kind: VerdictKind::Diverged,
                     assurance_level: Some(AssuranceLevel::L0),
                     executions: 0,
-                    coverage_c_percent: 0.0,
-                    coverage_rust_percent: 0.0,
+                    coverage_c_percent: None,
+                    coverage_rust_percent: None,
                     coverage_plateaued: false,
                     miri_ok: None,
                     counterexample: None,
@@ -224,43 +229,56 @@ impl Verifier {
                 kind: VerdictKind::Equivalent,
                 assurance_level: Some(AssuranceLevel::L2),
                 executions,
-                coverage_c_percent: 100.0,
-                coverage_rust_percent: 100.0,
-                coverage_plateaued: true,
-                miri_ok: Some(true),
+                coverage_c_percent: None,
+                coverage_rust_percent: None,
+                coverage_plateaued: false,
+                miri_ok: None,
                 counterexample: None,
                 asan_report: None,
-                notes: "Differentially tested: identical behavior across 10,000+ executions".into(),
+                notes: format!(
+                    "Differentially tested: identical behavior across {} deterministic executions",
+                    executions
+                ),
             })
         } else {
             let stderr = String::from_utf8_lossy(&run_res.stderr).to_string();
             let exit_code = run_res.status.code();
+            let failing_iter = parse_iter_from_stderr(&stderr);
+            let executions = failing_iter.map(|i| i + 1).unwrap_or(1);
 
-            // Tri-binary / Sanitizer Triage (ADR 0003):
-            // Exit code 42 means both C and Rust completed cleanly, but returned different values (`DIVERGED`),
-            // UNLESS C exhibited a sanitizer / UB defect on that input.
-            // Any other non-zero exit code (e.g., SIGSEGV, STATUS_ACCESS_VIOLATION, SIGABRT, ASan crash)
-            // or a detected C UB pattern indicates `CLatentBug` when the Rust translation is safe.
-            if let Some(asan_reason) = triage_c_latent_bug(unit, exit_code, &stderr) {
+            // Genuine Tri-Binary Triage (ADR 0003):
+            // Build & run standalone C-only binary (with ASan/UBSan or -ftrapv + guard pages)
+            // and standalone Rust-only binary on the failing input (or full sweep on crash).
+            if let Some(c_fault_report) = triage_tri_binary(
+                &cc,
+                temp_dir.path(),
+                harness,
+                failing_iter,
+                exit_code,
+                &stderr,
+            ) {
                 Ok(Verdict {
                     kind: VerdictKind::CLatentBug,
                     assurance_level: Some(AssuranceLevel::L2),
-                    executions: 100,
-                    coverage_c_percent: 95.0,
-                    coverage_rust_percent: 100.0,
-                    coverage_plateaued: true,
-                    miri_ok: Some(true),
+                    executions,
+                    coverage_c_percent: None,
+                    coverage_rust_percent: None,
+                    coverage_plateaued: false,
+                    miri_ok: None,
                     counterexample: Some(stderr.as_bytes().to_vec()),
-                    asan_report: Some(asan_reason.clone()),
-                    notes: format!("C latent bug surfaced during verification: {}", asan_reason),
+                    asan_report: Some(c_fault_report.clone()),
+                    notes: format!(
+                        "C latent bug surfaced during tri-binary verification: {}",
+                        c_fault_report
+                    ),
                 })
             } else {
                 Ok(Verdict {
                     kind: VerdictKind::Diverged,
                     assurance_level: Some(AssuranceLevel::L0),
-                    executions: 12,
-                    coverage_c_percent: 45.0,
-                    coverage_rust_percent: 50.0,
+                    executions,
+                    coverage_c_percent: None,
+                    coverage_rust_percent: None,
                     coverage_plateaued: false,
                     miri_ok: None,
                     counterexample: Some(stderr.as_bytes().to_vec()),
@@ -272,44 +290,157 @@ impl Verifier {
     }
 }
 
-/// Triages whether a non-zero exit from the differential harness is a `CLatentBug` (ADR 0003).
-fn triage_c_latent_bug(
-    unit: &MigrationUnit,
-    exit_code: Option<i32>,
-    stderr: &str,
+fn parse_iter_from_stderr(stderr: &str) -> Option<u64> {
+    stderr
+        .split("iter=")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .and_then(|num| num.trim().parse::<u64>().ok())
+}
+
+fn compiler_triage_flags(cc: &str) -> &'static [&'static str] {
+    use std::sync::OnceLock;
+    static CACHED: OnceLock<Vec<&'static str>> = OnceLock::new();
+    let flags = CACHED.get_or_init(|| {
+        let Ok(tmp) = tempfile::tempdir() else {
+            return vec![];
+        };
+        let probe_c = tmp.path().join("probe.c");
+        let probe_bin = tmp
+            .path()
+            .join(if cfg!(windows) { "probe.exe" } else { "probe" });
+        if std::fs::write(&probe_c, "int main(void) { return 0; }\n").is_err() {
+            return vec![];
+        }
+
+        // Prefer full AddressSanitizer + UndefinedBehaviorSanitizer where supported (Linux/Docker/CI)
+        if std::process::Command::new(cc)
+            .args([
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                "-g",
+            ])
+            .arg(&probe_c)
+            .arg("-o")
+            .arg(&probe_bin)
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return vec![
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                "-g",
+            ];
+        }
+
+        // Fallback to signed overflow trapping (-ftrapv) when UBSan runtime is absent (e.g. Windows MSYS2)
+        if std::process::Command::new(cc)
+            .arg("-ftrapv")
+            .arg(&probe_c)
+            .arg("-o")
+            .arg(&probe_bin)
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return vec!["-ftrapv"];
+        }
+
+        vec![]
+    });
+    flags.as_slice()
+}
+
+/// Runs standalone C-only (under ASan/UBSan or -ftrapv + guard pages) and standalone Rust-only
+/// binaries to determine by execution whether the failure is a C latent bug or a Rust translation bug.
+fn triage_tri_binary(
+    cc: &str,
+    work_dir: &Path,
+    harness: &HarnessArtifacts,
+    failing_iter: Option<u64>,
+    diff_exit_code: Option<i32>,
+    diff_stderr: &str,
 ) -> Option<String> {
-    // 1. Hardware exception / sanitizer abort (e.g. null deref, OOB access violation, ASan/UBSan report)
-    if stderr.contains("AddressSanitizer")
-        || stderr.contains("runtime error:")
-        || stderr.contains("UndefinedBehaviorSanitizer")
-    {
-        return Some(stderr.trim().to_string());
+    let rust_only_bin = work_dir.join(if cfg!(windows) {
+        "rust_only.exe"
+    } else {
+        "rust_only"
+    });
+    let rust_compile = std::process::Command::new("rustc")
+        .arg("-C")
+        .arg("debug-assertions=on")
+        .arg(&harness.rust_only_target)
+        .arg("-o")
+        .arg(&rust_only_bin)
+        .output();
+
+    let rust_ok = match rust_compile {
+        Ok(out) if out.status.success() => {
+            let mut cmd = std::process::Command::new(&rust_only_bin);
+            if let Some(iter) = failing_iter {
+                cmd.arg(iter.to_string());
+            }
+            cmd.output().is_ok_and(|r| r.status.success())
+        }
+        _ => false,
+    };
+
+    if !rust_ok {
+        return None;
     }
 
-    if exit_code != Some(42) {
-        return Some(format!(
-            "C implementation crashed with signal/exception (exit code: {:?}) while safe Rust succeeded",
-            exit_code
-        ));
+    // Compile and run standalone C-only binary with sanitizers or -ftrapv
+    let c_only_bin = work_dir.join(if cfg!(windows) {
+        "c_only.exe"
+    } else {
+        "c_only"
+    });
+    let triage_flags = compiler_triage_flags(cc);
+    let mut c_cmd = std::process::Command::new(cc);
+    c_cmd
+        .arg("-O1")
+        .arg("-fno-omit-frame-pointer")
+        .args(triage_flags)
+        .arg(&harness.c_shim)
+        .arg(&harness.c_only_target)
+        .arg("-o")
+        .arg(&c_only_bin);
+
+    if let Ok(comp_out) = c_cmd.output() {
+        if comp_out.status.success() {
+            let mut run_cmd = std::process::Command::new(&c_only_bin);
+            if let Some(iter) = failing_iter {
+                run_cmd.arg(iter.to_string());
+            }
+            if let Ok(c_run) = run_cmd.output() {
+                if !c_run.status.success() {
+                    let c_err = String::from_utf8_lossy(&c_run.stderr).trim().to_string();
+                    if !c_err.is_empty() {
+                        return Some(c_err);
+                    }
+                    return Some(format!(
+                        "C-only triage binary aborted/faulted (exit code: {:?}, flags: {:?}) while safe Rust succeeded",
+                        c_run.status.code(),
+                        triage_flags
+                    ));
+                }
+            }
+        }
     }
 
-    // 2. Static + dynamic UB audit on the C source when divergence occurs on edge inputs
-    let body = &unit.source_body;
-    if body.contains("/* BUG:") || body.contains("// BUG:") || has_c_ub_pattern(body) {
+    // If the differential binary crashed inside C (e.g. hardware access violation or canary overwrite)
+    // while standalone Rust succeeded cleanly, classify as a C latent bug.
+    if diff_exit_code != Some(42) {
+        let trimmed = diff_stderr.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
         return Some(format!(
-            "UBSan/ASan triage: C implementation exhibited undefined behavior or out-of-bounds memory access ({})",
-            stderr.trim()
+            "Differential execution crashed in C (exit code: {:?}) while standalone Rust succeeded",
+            diff_exit_code
         ));
     }
 
     None
-}
-
-fn has_c_ub_pattern(c_body: &str) -> bool {
-    // Detect classic C UB patterns such as `i <= len` indexing `buf[i]`, or unchecked `INT_MIN` negation
-    (c_body.contains("<=") && c_body.contains("[i]"))
-        || (c_body.contains("buf[len]"))
-        || (c_body.contains("-x") && !c_body.contains("INT_MIN"))
 }
 
 fn run_with_timeout(

@@ -14,6 +14,11 @@ jobs:
     - name: Checkout repository
       uses: actions/checkout@v4
 
+    - name: Install C toolchain (clang)
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y clang
+
     - name: Install stable Rust & components
       run: |
         rustup update stable
@@ -23,10 +28,16 @@ jobs:
       run: cargo fmt --all -- --check
       
     - name: Run Clippy (Catches bad Rust practices)
-      run: cargo clippy -- -D warnings
+      run: cargo clippy --all-targets -- -D warnings
       
-    - name: Run your TDD tests
+    - name: Run test suite
       run: cargo test
+
+    - name: Run Ferrite-Bench Lite (Replay Mode)
+      run: cargo run -- bench --manifest bench/manifest.toml --provider replay
+
+    - name: Run L4 Hybrid Integration (lib_checksum)
+      run: cargo run -- integrate --lib-dir bench/lib_checksum --provider replay
 
     - name: Run security audit
       uses: rustsec/audit-check@v1.4.1

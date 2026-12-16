@@ -128,8 +128,8 @@ void c_rb_clear(CRingBuf *rb) {
                 kind: VerdictKind::HarnessFailed,
                 assurance_level: Some(AssuranceLevel::L0),
                 executions: 0,
-                coverage_c_percent: 0.0,
-                coverage_rust_percent: 0.0,
+                coverage_c_percent: None,
+                coverage_rust_percent: None,
                 coverage_plateaued: false,
                 miri_ok: None,
                 counterexample: None,
@@ -308,8 +308,8 @@ fn main() {{
                 kind: VerdictKind::HarnessFailed,
                 assurance_level: Some(AssuranceLevel::L0),
                 executions: 0,
-                coverage_c_percent: 0.0,
-                coverage_rust_percent: 0.0,
+                coverage_c_percent: None,
+                coverage_rust_percent: None,
                 coverage_plateaued: false,
                 miri_ok: None,
                 counterexample: None,
@@ -323,26 +323,42 @@ fn main() {{
 
         let run_out = std::process::Command::new(&runner_bin).output()?;
         if run_out.status.success() {
+            let stdout = String::from_utf8_lossy(&run_out.stdout);
+            let executions = stdout
+                .lines()
+                .find_map(|l| l.strip_prefix("L3_SUCCESS: executions="))
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(2000);
             Ok(Verdict {
                 kind: VerdictKind::Equivalent,
                 assurance_level: Some(AssuranceLevel::L3),
-                executions: 2000,
-                coverage_c_percent: 100.0,
-                coverage_rust_percent: 100.0,
-                coverage_plateaued: true,
-                miri_ok: Some(true),
+                executions,
+                coverage_c_percent: None,
+                coverage_rust_percent: None,
+                coverage_plateaued: false,
+                miri_ok: None,
                 counterexample: None,
                 asan_report: None,
-                notes: "L3 stateful API-sequence fuzzing verified across 2,000 push/pop/len/clear operations".into(),
+                notes: format!(
+                    "L3 stateful API-sequence fuzzing verified across {} push/pop/len/clear operations",
+                    executions
+                ),
             })
         } else {
             let stderr = String::from_utf8_lossy(&run_out.stderr).to_string();
+            let executions = stderr
+                .split("at step ")
+                .nth(1)
+                .and_then(|s| s.split(':').next())
+                .and_then(|n| n.trim().parse::<u64>().ok())
+                .map(|step| step + 1)
+                .unwrap_or(1);
             Ok(Verdict {
                 kind: VerdictKind::Diverged,
                 assurance_level: Some(AssuranceLevel::L0),
-                executions: 10,
-                coverage_c_percent: 60.0,
-                coverage_rust_percent: 60.0,
+                executions,
+                coverage_c_percent: None,
+                coverage_rust_percent: None,
                 coverage_plateaued: false,
                 miri_ok: None,
                 counterexample: Some(stderr.as_bytes().to_vec()),

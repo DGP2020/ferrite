@@ -4,7 +4,7 @@ use crate::analyze::Analyzer;
 use crate::models::{AssuranceLevel, VerdictKind};
 use crate::policy::StaticPolicy;
 use crate::provider::LlmProvider;
-use crate::translate::{validate_rust_ast, Translator};
+use crate::translate::Translator;
 use crate::verify::Verifier;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -69,13 +69,16 @@ impl BenchSummary {
         out.push_str(
             "================================================================================\n",
         );
+        let mode_banner = if self.provider_mode == "replay" {
+            "        FERRITE-BENCH LITE LEADERBOARD [REPLAY MODE - HUMAN REFERENCE FIXTURES]\n  Note: Replay translations are human-written reference Rust (not LLM output).\n"
+        } else {
+            "        FERRITE-BENCH LITE LEADERBOARD\n"
+        };
         out.push_str(&format!(
-            "        FERRITE-BENCH LITE LEADERBOARD [{} - REPLAY MODE]\n",
+            "{}  Provider: {}\n",
+            mode_banner,
             self.provider_mode.to_uppercase()
         ));
-        out.push_str(
-            "  Note: Replay translations are human-written reference Rust (not LLM output).\n",
-        );
         out.push_str(
             "================================================================================\n",
         );
@@ -167,39 +170,20 @@ impl BenchRunner {
                     )
                 })?;
 
-            let attempt = translator.translate_one(&unit, &[])?;
-            if !attempt.compile_result.ok {
-                let actual = VerdictKind::CompileFailed;
-                let matched = actual == entry.expected_verdict;
-                if matched {
-                    matched_expectations += 1;
-                }
-                results.push(BenchItemResult {
-                    name: entry.name.clone(),
-                    library: entry.library.clone(),
-                    tier: entry.tier,
-                    expected_verdict: entry.expected_verdict,
-                    actual_verdict: actual,
-                    assurance_level: None,
-                    matched,
-                    executions: 0,
-                    unsafe_lines: 0,
-                    notes: attempt.compile_result.errors.join("; "),
-                });
-                continue;
+            let outcome = translator.translate_and_verify(&unit, &verifier, 2)?;
+            let verdict = outcome.verdict;
+            let actual = verdict.kind;
+
+            if actual != VerdictKind::CompileFailed {
+                compiled_count += 1;
             }
-
-            compiled_count += 1;
-            let (_, unsafe_lines) = validate_rust_ast(&attempt.rust_code, &unit.name)?;
-            let verdict = verifier.verify(&unit, &attempt.rust_code)?;
-
             if verdict.assurance_level == Some(AssuranceLevel::L2) {
                 l2_verified_count += 1;
             }
-            if verdict.kind == VerdictKind::CLatentBug {
+            if actual == VerdictKind::CLatentBug {
                 c_latent_bugs_found += 1;
             }
-            let matched = verdict.kind == entry.expected_verdict;
+            let matched = actual == entry.expected_verdict;
             if matched {
                 matched_expectations += 1;
             }
@@ -209,11 +193,11 @@ impl BenchRunner {
                 library: entry.library.clone(),
                 tier: entry.tier,
                 expected_verdict: entry.expected_verdict,
-                actual_verdict: verdict.kind,
+                actual_verdict: actual,
                 assurance_level: verdict.assurance_level,
                 matched,
                 executions: verdict.executions,
-                unsafe_lines,
+                unsafe_lines: outcome.unsafe_line_count,
                 notes: verdict.notes,
             });
         }
