@@ -317,6 +317,7 @@ fn compiler_triage_flags(cc: &str) -> &'static [&'static str] {
         if std::process::Command::new(cc)
             .args([
                 "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all",
                 "-fno-omit-frame-pointer",
                 "-g",
             ])
@@ -325,9 +326,14 @@ fn compiler_triage_flags(cc: &str) -> &'static [&'static str] {
             .arg(&probe_bin)
             .output()
             .is_ok_and(|o| o.status.success())
+            && std::process::Command::new(&probe_bin)
+                .env("ASAN_OPTIONS", "detect_leaks=0")
+                .output()
+                .is_ok_and(|o| o.status.success())
         {
             return vec![
                 "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all",
                 "-fno-omit-frame-pointer",
                 "-g",
             ];
@@ -408,12 +414,18 @@ fn triage_tri_binary(
     if let Ok(comp_out) = c_cmd.output() {
         if comp_out.status.success() {
             let mut run_cmd = std::process::Command::new(&c_only_bin);
+            run_cmd
+                .env("UBSAN_OPTIONS", "halt_on_error=1:abort_on_error=1")
+                .env("ASAN_OPTIONS", "detect_leaks=0");
             if let Some(iter) = failing_iter {
                 run_cmd.arg(iter.to_string());
             }
             if let Ok(c_run) = run_cmd.output() {
-                if !c_run.status.success() {
-                    let c_err = String::from_utf8_lossy(&c_run.stderr).trim().to_string();
+                let c_err = String::from_utf8_lossy(&c_run.stderr).trim().to_string();
+                let sanitizer_fired = c_err.contains("runtime error:")
+                    || c_err.contains("AddressSanitizer")
+                    || c_err.contains("UndefinedBehaviorSanitizer");
+                if !c_run.status.success() || sanitizer_fired {
                     if !c_err.is_empty() {
                         return Some(c_err);
                     }
